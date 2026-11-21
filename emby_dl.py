@@ -1132,7 +1132,8 @@ class EmbyAPI:
                 raise UsageError(f"Item {series_id} is not a Series (type={item.get('Type')})")
             if self._series_cache and item.get("Name"):
                 self._series_cache.set(item["Name"], str(series_id))
-                self._series_cache.set(query, str(series_id))
+                if query:
+                    self._series_cache.set(query, str(series_id))
             return item
 
         # 2. Check local series cache & dataset (instant 0.02s lookup)
@@ -4144,6 +4145,73 @@ def make_api(config: Dict[str, Any]) -> EmbyAPI:
     return EmbyAPI(config)
 
 
+_GUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _looks_like_series_id(token: Optional[str]) -> bool:
+    text = str(token or "").strip()
+    return bool(text.isdigit() or _GUID_RE.match(text))
+
+
+def normalize_series_selection(series: Optional[str], spec: List[str],
+                               series_id: Optional[str]) -> Tuple[Optional[str], List[str]]:
+    """With an explicit ID, a leading spec token is a spec, not a name."""
+    if series_id and series is not None and is_spec_token(str(series)):
+        return None, [str(series)] + list(spec or [])
+    return series, list(spec or [])
+
+
+def resolve_series_item(api: EmbyAPI, series: Optional[str],
+                        series_id: Optional[str]) -> Dict[str, Any]:
+    """Resolve a series by name and/or ID, warning on contradictory names."""
+    query = str(series or "").strip()
+    explicit_id = str(series_id).strip() if series_id else ""
+    if not query and not explicit_id:
+        raise UsageError(
+            "Missing series name or --series-id "
+            "(e.g. emby-dl plan <series> [spec...] or --series-id <id>)."
+        )
+
+    if not explicit_id and query and _looks_like_series_id(query):
+        try:
+            candidate = api.get_item(query)
+            if candidate and candidate.get("Type") == "Series" \
+                    and candidate.get("Id"):
+                explicit_id = str(candidate["Id"])
+        except ToolError:
+            pass
+
+    if not explicit_id:
+        return api.resolve_series(query)
+
+    cached_before = api._series_cache.get(query) if api._series_cache else None
+    item = api.resolve_series(query, explicit_id)
+    canonical = str(item.get("Name") or "")
+    if query and normalize_name(query) != normalize_name(canonical):
+        other_id = ""
+        if cached_before:
+            other_id = str(cached_before)
+        else:
+            try:
+                matches = [
+                    result for result in api.search_series(query)
+                    if normalize_name(result.get("Name", "")) == normalize_name(query)
+                ]
+            except ToolError:
+                matches = []
+            if len(matches) == 1:
+                other_id = str(matches[0].get("Id") or "")
+        if other_id and other_id != explicit_id:
+            warn(
+                f"Warning: name {query!r} belongs to a different series "
+                f"(id={other_id}); using --series-id {explicit_id} ({canonical})."
+            )
+    return item
+
+
 def resolution_for(args: argparse.Namespace) -> List[str]:
     return getattr(args, "spec", []) or []
 
@@ -4153,11 +4221,15 @@ def cmd_download(args: argparse.Namespace, config: Dict[str, Any],
     queue_file = getattr(args, "file", None)
     series_list = getattr(args, "series_list", None) or []
     series_arg = getattr(args, "series", None) or ""
+    series_id = getattr(args, "series_id", None)
     has_delimiter = bool(series_arg and ("," in series_arg or ";" in series_arg))
 
-    if queue_file or series_list or has_delimiter or (not series_arg and not queue_file):
-        if not series_arg and not queue_file and not series_list:
-            raise UsageError("Missing series name (e.g. emby-dl download <series> [spec...]) or pass -f <queue_file>")
+    if not series_arg and not queue_file and not series_list and not series_id:
+        raise UsageError(
+            "Missing series name or --series-id (e.g. emby-dl download <series> "
+            "[spec...], --series-id <id>, or -f <queue_file>)."
+        )
+    if queue_file or series_list or has_delimiter:
         api = make_api(config)
         dataset = DatasetManager(get_downloads_path(config))
         queue: List[QueueItem] = []
@@ -4191,8 +4263,10 @@ def cmd_download(args: argparse.Namespace, config: Dict[str, Any],
                                  json_output, notify_summary=notify_summary)
 
     api = make_api(config)
-    series = api.resolve_series(args.series, getattr(args, "series_id", None))
-    selection = parse_selection(resolution_for(args))
+    series_name, spec_tokens = normalize_series_selection(
+        getattr(args, "series", None), resolution_for(args), series_id)
+    series = resolve_series_item(api, series_name, series_id)
+    selection = parse_selection(spec_tokens)
     source_spec = parse_source_spec(getattr(args, "source", "1"))
     dataset = DatasetManager(get_downloads_path(config))
     plan = build_plan(api, dataset, config, series, selection,
@@ -4235,11 +4309,15 @@ def cmd_plan(args: argparse.Namespace, config: Dict[str, Any],
     queue_file = getattr(args, "file", None)
     series_list = getattr(args, "series_list", None) or []
     series_arg = getattr(args, "series", None) or ""
+    series_id = getattr(args, "series_id", None)
     has_delimiter = bool(series_arg and ("," in series_arg or ";" in series_arg))
 
-    if queue_file or series_list or has_delimiter or (not series_arg and not queue_file):
-        if not series_arg and not queue_file and not series_list:
-            raise UsageError("Missing series name (e.g. emby-dl plan <series> [spec...]) or pass -f <queue_file>")
+    if not series_arg and not queue_file and not series_list and not series_id:
+        raise UsageError(
+            "Missing series name or --series-id (e.g. emby-dl plan <series> "
+            "[spec...], --series-id <id>, or -f <queue_file>)."
+        )
+    if queue_file or series_list or has_delimiter:
         api = make_api(config)
         dataset = DatasetManager(get_downloads_path(config))
         queue: List[QueueItem] = []
@@ -4259,8 +4337,10 @@ def cmd_plan(args: argparse.Namespace, config: Dict[str, Any],
         return plan_queue(api, dataset, config, queue, json_output)
 
     api = make_api(config)
-    series = api.resolve_series(args.series, getattr(args, "series_id", None))
-    selection = parse_selection(resolution_for(args))
+    series_name, spec_tokens = normalize_series_selection(
+        getattr(args, "series", None), resolution_for(args), series_id)
+    series = resolve_series_item(api, series_name, series_id)
+    selection = parse_selection(spec_tokens)
     source_spec = parse_source_spec(getattr(args, "source", "1"))
     dataset = DatasetManager(get_downloads_path(config))
     plan = build_plan(api, dataset, config, series, selection,
@@ -4711,7 +4791,9 @@ def cmd_verify(args: argparse.Namespace, config: Dict[str, Any],
 
 def cmd_watch(args: argparse.Namespace, config: Dict[str, Any],
               json_output: bool) -> int:
-    tokens = resolution_for(args)
+    series_id = getattr(args, "series_id", None)
+    series_name, tokens = normalize_series_selection(
+        getattr(args, "series", None), resolution_for(args), series_id)
     if not tokens:
         tokens = ["missing"]
     selection = parse_selection(tokens)
@@ -4731,14 +4813,14 @@ def cmd_watch(args: argparse.Namespace, config: Dict[str, Any],
     )
 
     if not json_output:
-        info(f"Watching {args.series} ({selection['mode']}); interval {interval}s. "
-             "Ctrl-C to stop.")
+        info(f"Watching {series_name or series_id} ({selection['mode']}); "
+             f"interval {interval}s. Ctrl-C to stop.")
 
     while True:
         code = 0
         try:
             api = make_api(config)
-            series = api.resolve_series(args.series, getattr(args, "series_id", None))
+            series = resolve_series_item(api, series_name, series_id)
             dataset = DatasetManager(get_downloads_path(config))
             plan = build_plan(api, dataset, config, series, selection,
                               resolve_unknown_sizes=False, source_spec=source_spec,
@@ -4937,7 +5019,8 @@ def cmd_search(args: argparse.Namespace, config: Dict[str, Any],
 def cmd_list(args: argparse.Namespace, config: Dict[str, Any],
              json_output: bool) -> int:
     api = make_api(config)
-    series = api.resolve_series(args.series, getattr(args, "series_id", None))
+    series = resolve_series_item(
+        api, getattr(args, "series", None), getattr(args, "series_id", None))
     seasons = sorted(
         api.get_series_seasons(series["Id"]),
         key=lambda season: parse_int(season.get("IndexNumber")) or 0,
@@ -5673,7 +5756,7 @@ Subcommand Help:
     add_json(verify)
 
     watch = sub.add_parser("watch", help="Poll for new episodes and download them")
-    watch.add_argument("series")
+    watch.add_argument("series", nargs="?")
     watch.add_argument("spec", nargs="*")
     watch.add_argument("--series-id")
     watch.add_argument("--source", default="1",
@@ -5709,7 +5792,7 @@ Subcommand Help:
     add_json(search)
 
     listing = sub.add_parser("list", help="List seasons and episode counts")
-    listing.add_argument("series")
+    listing.add_argument("series", nargs="?")
     listing.add_argument("--series-id")
     add_json(listing)
 

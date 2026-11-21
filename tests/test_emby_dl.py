@@ -1260,6 +1260,93 @@ class EmbyToolTest(unittest.TestCase):
         self.assertFalse(payload["state"]["running"])
         self.assertTrue(payload["state"].get("stale"))
 
+    # -- --series-id completeness regressions (reports 2026-11-14) --------
+
+    def test_id_only_plan_and_list(self):
+        res = self.run_tool("plan", "--series-id", "s1", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.last_json(res.stdout)["series"]["id"], "s1")
+
+        listing = self.run_tool("list", "--series-id", "s1", "--json")
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertEqual(self.last_json(listing.stdout)["series_name"],
+                         "Alpha Show")
+
+    def test_id_only_bare_specs_and_first_spec_token(self):
+        res = self.run_tool("plan", "--series-id", "s1", "S1", "E1", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        plan = self.last_json(res.stdout)
+        self.assertEqual(plan["series"]["id"], "s1")
+        self.assertEqual(plan["selection"],
+                         {"mode": "episodes", "season": 1, "low": 1,
+                          "high": None})
+
+    def test_id_as_name(self):
+        self.state["series"].append(
+            {"Id": "145073", "Name": "Gamma Show", "Type": "Series",
+             "ProductionYear": 2022})
+        self.state["seasons"]["145073"] = [
+            {"Id": "seg", "IndexNumber": 1, "Name": "Season 1"}]
+        self.state["episodes"]["seg"] = [
+            make_episode("eg1", 1, "Pilot", 10_000)]
+        self.state["payloads"]["eg1"] = pattern_bytes(10_000, 7)
+
+        res = self.run_tool("plan", "145073", "S1", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.last_json(res.stdout)["series"]["id"], "145073")
+
+    def test_numeric_token_prefers_existing_id(self):
+        self.state["series"].append(
+            {"Id": "2020", "Name": "ID Show", "Type": "Series",
+             "ProductionYear": 2020})
+        self.state["series"].append(
+            {"Id": "s3", "Name": "2020", "Type": "Series",
+             "ProductionYear": 2020})
+        for series_id in ("2020", "s3"):
+            season_id = f"se_{series_id}"
+            self.state["seasons"][series_id] = [
+                {"Id": season_id, "IndexNumber": 1, "Name": "Season 1"}]
+            self.state["episodes"][season_id] = [
+                make_episode(f"e_{series_id}", 1, "Pilot", 10_000)]
+
+        res = self.run_tool("plan", "2020", "S1", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.last_json(res.stdout)["series"]["id"], "2020")
+
+    def test_numeric_name_falls_back_to_search(self):
+        self.state["series"].append(
+            {"Id": "s3", "Name": "2021", "Type": "Series",
+             "ProductionYear": 2021})
+        self.state["seasons"]["s3"] = [
+            {"Id": "se3", "IndexNumber": 1, "Name": "Season 1"}]
+        self.state["episodes"]["se3"] = [
+            make_episode("e3", 1, "Pilot", 10_000)]
+
+        res = self.run_tool("plan", "2021", "S1", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.last_json(res.stdout)["series"]["id"], "s3")
+
+    def test_watch_id_only_once(self):
+        res = self.run_tool("watch", "--series-id", "s1", "--once", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        events = [json.loads(line) for line in res.stdout.splitlines()
+                  if line.strip().startswith("{")]
+        ticks = [event for event in events
+                 if event.get("event") == "watch_tick"]
+        self.assertTrue(ticks)
+        self.assertEqual(ticks[0]["series"]["id"], "s1")
+
+    def test_name_id_contradiction_warns(self):
+        (self.downloads / ".emby_series_cache.json").write_text(
+            json.dumps({"Beta Show": "s2"}), encoding="utf-8")
+
+        res = self.run_tool("plan", "Beta Show", "S1",
+                            "--series-id", "s1", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.last_json(res.stdout)["series"]["id"], "s1")
+        self.assertIn("Beta Show", res.stderr)
+        self.assertIn("Alpha Show", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
