@@ -78,7 +78,7 @@ try:
 except ImportError:
     msvcrt = None
 
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 PROG = "emby_dl"
 SCHEMA_VERSION = 3
 
@@ -2201,7 +2201,8 @@ def parse_selection(tokens: List[str]) -> Dict[str, Any]:
     def fail(token: str) -> None:
         raise UsageError(
             f"Invalid spec token: {token!r}. Expected all, last, missing, new, "
-            "S<N>, E<M>, E<M>-<K>, S<N>E<M>, or S<N>E<M>-<K>; nothing was downloaded."
+            "S<N>, S<N> E<M>, S<N> E<M>-<K>, S<N>E<M>, or S<N>E<M>-<K>; "
+            "nothing was downloaded."
         )
 
     if not tokens:
@@ -5543,7 +5544,16 @@ def normalize_argv(argv: List[str]) -> List[str]:
     while index < len(argv):
         token = argv[index]
         if token == "--":
-            positionals.extend(argv[index + 1:])
+            trailing = argv[index + 1:]
+            for trailing_token in trailing:
+                if trailing_token.startswith("-") and trailing_token != "-":
+                    flag_name = trailing_token.split("=", 1)[0]
+                    if flag_name in KNOWN_FLAGS:
+                        raise UsageError(
+                            f"Option {flag_name} must precede '--'; options "
+                            "after '--' cannot be parsed. Nothing was done."
+                        )
+            positionals.extend(trailing)
             break
         if token.startswith("-") and token != "-":
             name = token.split("=", 1)[0]

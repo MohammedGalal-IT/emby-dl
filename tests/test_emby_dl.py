@@ -485,7 +485,7 @@ class EmbyToolTest(unittest.TestCase):
         self.assertEqual(entry["series_id"], "s1")
         self.assertEqual(entry["relative_path"],
                          "Alpha Show/Season 1/Alpha Show - S01E01.mkv")
-        self.assertEqual(entry["tool_version"], "1.3.4")
+        self.assertEqual(entry["tool_version"], "1.3.5")
         self.assertGreaterEqual(int(entry["attempts"]), 1)
         series_dataset = json.loads(
             (self.downloads / "Alpha Show" / "downloaded_dataset.json")
@@ -1004,7 +1004,7 @@ class EmbyToolTest(unittest.TestCase):
         self.assertTrue(cache.exists())
         data = json.loads(cache.read_text(encoding="utf-8"))
         self.assertEqual(data["server_name"], "FakeKing")
-        self.assertEqual(data["tool_version"], "1.3.4")
+        self.assertEqual(data["tool_version"], "1.3.5")
         original = data["updated_at"]
 
         # --reset-caps clears the cache; the same command re-probes and
@@ -1433,6 +1433,25 @@ class EmbyToolTest(unittest.TestCase):
         payload = self.last_json(res.stdout)
         self.assertIn("entries", payload)
         self.assertEqual(self.state["stream_requests"], [])
+
+    def test_option_after_double_dash_rejected(self):
+        res = self.run_tool("queue", "plan", "Alpha Show", "S1", "--",
+                            "dummy", "S1E1", "--series-id", "s1", "--json")
+        self.assertEqual(res.returncode, 4, res.stdout + res.stderr)
+        error = self.last_json(res.stdout)
+        self.assertEqual(error["code"], 4)
+        self.assertIn("precede", error["error"].lower())
+        self.assertIn("--", error["error"])
+
+    def test_spec_error_message_matches_grammar(self):
+        res = self.run_tool("plan", "Alpha Show", "E8", "--json")
+        self.assertEqual(res.returncode, 4, res.stdout + res.stderr)
+        error = self.last_json(res.stdout)
+        self.assertEqual(error["code"], 4)
+        # Standalone E<M>/E<M>-<K> is not a valid spec and must not be
+        # advertised; only season-qualified forms are real grammar.
+        self.assertNotIn("E<M>, E<M>-<K>", error["error"])
+        self.assertIn("S<N> E<M>", error["error"])
 
 
 if __name__ == "__main__":
