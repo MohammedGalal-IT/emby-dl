@@ -23,7 +23,7 @@ This skill is a self-contained, definitive operational manual and institutional 
 ## 1. Tool Identity & GitHub Repository
 
 - **Project Name:** `emby-dl` (CLI commands: `emby-dl` and `emby_dl`)
-- **Current Version:** `1.3.4` (2026-11-20)
+- **Current Version:** `1.3.5` (2026-11-21)
 - **Official GitHub Repository:** **[https://github.com/MohammedGalal-IT/emby-dl](https://github.com/MohammedGalal-IT/emby-dl)**
 - **License:** MIT
 - **Architecture:** Pure Python 3.9+ standard library + `curl` + `ffmpeg` (zero third-party Python dependencies required).
@@ -152,11 +152,12 @@ Environment variables take precedence over configuration files (`CLI flags > ENV
      - `verdict`: Per-file result (`downloaded`, `skipped`, `self_healed`, `failed`) and reason.
      - `summary`: Overall batch summary.
 
-4. **ALWAYS Disambiguate with `--series-id` When Ambiguous (Universal Support):**
+4. **Prefer `--series-id` for unambiguous selection (Universal Support):**
    - If an Emby server has multiple series with the same name, `emby-dl` strictly refuses to guess and exits with **code 4**, listing candidates with their IDs and release years.
-   - Always supply `--series-id <id>` (e.g. `emby-dl plan "Black Clover" --series-id 276491 S2`).
-   - `--series-id` is supported universally across all input modes: single downloads, planning, queue text files (`Show S1 --series-id 1234`), `queue add`, `watch`, and `verify`.
-   - **Smart Series Resolution Cache:** The tool automatically caches resolved series IDs locally in `.emby_series_cache.json` and seeds from `downloaded_dataset.json`. Subsequent commands resolve in **0.02 seconds** directly via `/Items/{id}`, completely eliminating server-side full-library search timeouts.
+   - Supply `--series-id <id>` (e.g. `emby-dl plan "Black Clover" --series-id 276491 S2`). The ID always wins over the name; if the name clearly belongs to another series, a warning goes to stderr and the ID is still used.
+   - **ID-only usage (v1.3.5):** `--series-id` is a complete selector on its own — no dummy name needed. Bare specs after the ID are parsed as specs: `emby-dl plan --series-id 267519 S1 E24`. A lone numeric or GUID positional is treated as an ID only when the server confirms it is a Series; otherwise it stays a name search. Works in `plan`, `download`, `list`, `verify`, `watch`, `queue`, and `queue add`.
+   - `--series-id` is supported across all input modes: single downloads, planning, queue text files (`Show S1 --series-id 1234`), `queue add`, `watch`, `verify`, and `list`.
+   - **Smart Series Resolution Cache:** The tool caches validated name→ID mappings in `.emby_series_cache.json` and seeds from `downloaded_dataset.json`, giving **0.02-second** lookups via `/Items/{id}` with no full-library search. Only the server's canonical title and the ID itself are cached; junk names passed with `--series-id` are never stored. Inspect with `emby-dl cache list --json`, clear with `emby-dl cache clear --json`.
 
 5. **NEVER Issue Manual `curl` or `Range:` Requests Directly:**
    - Emby servers (specifically 4.9.x on Windows) hang indefinitely on HTTP `Range: bytes=...` headers. `emby-dl` contains specialized probe-and-restart logic designed specifically for this bug. Let the tool manage curl.
@@ -185,21 +186,26 @@ emby-dl init [--server-url URL] [--username USER] [--password PWD]
 
 # Dry run / pre-flight plan
 emby-dl plan "Series Name" [spec] [--series-id ID] [--source 1|N|max] [--json]
+emby-dl plan --series-id ID [spec] [--json]       # ID-only; bare specs are specs
 emby-dl plan -f queue.txt [--json]
 
 # Download episodes (subcommand optional: bare series name defaults to download)
 emby-dl download "Series Name" [spec] [--series-id ID] [--source 1|N|max] [--json]
+emby-dl download --series-id ID [spec] [--json]
 emby-dl download -f queue.txt [--notify] [--json]
 emby-dl "Series Name" [spec] [--series-id ID] [--source 1|N|max] [--json]
+emby-dl 267519 S1 E24 [--json]                    # numeric/GUID positional ID
 
 # Multi-series queue execution and management
 emby-dl queue "Show A" "Show B" "Show C" [--json]
 emby-dl queue "Show A" S1 ';' "Show B" all [--json]
 emby-dl queue -f queue.txt [--notify] [--json]
 emby-dl queue add "Show A" S1 [--series-id ID] [--source 1|N|max]
+emby-dl queue add --series-id ID [spec]           # stores canonical server name
 emby-dl queue list [--json]
 emby-dl queue run [--notify] [--progress auto|plain|json|none]
 emby-dl queue plan [-f queue.txt] [--json]
+emby-dl queue plan --series-id ID [spec] [--json]
 emby-dl queue remove <index>
 emby-dl queue clear
 
@@ -208,9 +214,11 @@ emby-dl status [--json]
 
 # Verify disk files against server exact sizes
 emby-dl verify ["Series Name"] [--series-id ID] [--fix] [--json]
+emby-dl verify --series-id ID [--fix] [--json]    # checks only that series
 
 # Poll for new / missing episodes periodically
 emby-dl watch "Series Name" [spec] [--interval 600] [--once] [--json]
+emby-dl watch --series-id ID [--interval 600] [--once] [--json]
 
 # Dataset maintenance (Schema v3)
 emby-dl dataset --stats               # Show per-series byte counts & episodes
@@ -229,8 +237,12 @@ emby-dl login --username "user" [--password "pwd"]
 
 # Search & discovery
 emby-dl search "query" [--limit 30] [--json]
-emby-dl list "Series Name" [--series-id ID] [--json]
+emby-dl list ["Series Name"] [--series-id ID] [--json]
 emby-dl config [--json]
+
+# Series-name cache management (v1.3.5)
+emby-dl cache list [--json]                       # show cached name → ID entries
+emby-dl cache clear [--json]                      # remove the cache file only
 ```
 
 ---
@@ -286,6 +298,7 @@ emby-dl queue plan -f queue.txt --json
 
 **Queue safety rules:**
 - A quoted spec token such as `"S1 E24"` is parsed as a spec, never as a series name.
+- Use `';'` (quoted) to separate series groups. `--` is only a series-group separator: all options must precede it, and an option after `--` is rejected with exit `4` instead of being silently misparsed.
 - Any unresolved series or invalid spec aborts the whole queue with exit `4` **before**
   any transfer starts. Never tolerate a "could not resolve" warning.
 - With `--json`, the first event is `start` with `total_series`, `total_episodes`,
@@ -308,7 +321,7 @@ The Flower of Evil - زهرة الشر S1 E1-10
 - If an individual episode fails, `emby-dl` automatically reschedules it to the end of the series queue (`pending_queue.append(failed_item)`).
 - The agent's overall queue never halts due to a single transient glitch.
 - On multi-series runs, `Total Queue` and live `ETA` are streamed in real time.
-- All resolved series IDs are cached in `.emby_series_cache.json` for instant 0.02s zero-search future lookups.
+- Validated name→ID mappings are cached in `.emby_series_cache.json` for instant 0.02s zero-search lookups; manage them with `cache list` / `cache clear`.
 
 ---
 
@@ -456,6 +469,8 @@ These facts are verified against Emby Server 4.9.x on Windows (host: **المل�
 | `hls_error: duration mismatch` | keyframe padding → tolerance `max(90 s, 3%)`; investigate only if persistent |
 | `Can't write packet with unknown timestamp` | automatic MP4-intermediate repair; if it persists, check the ffmpeg build |
 | `queue ... ; ...` runs only the first series | the shell consumed `;` → quote `';'` or use quoted spec tokens with no delimiter |
+| exit `4` with "must precede `--`" | an option appeared after the `--` group separator → move all options before `--`, or use quoted `';'` |
+| a junk name keeps resolving after `--series-id` | a stale pre-v1.3.5 cache entry → `emby-dl cache clear` then rerun |
 | `queue` exits `4` with "unresolved or invalid queue items" | a token was treated as a series name; fix the args — nothing was downloaded |
 | Telegram polling frozen / `409 Conflict` | dangling webhook → restart; the bot calls `deleteWebhook` on startup |
 | `/queue` says `Unknown command` | long-running process has old bytecode → restart the process |
@@ -463,4 +478,4 @@ These facts are verified against Emby Server 4.9.x on Windows (host: **المل�
 
 ---
 
-*Last updated: Fri 2026-11-20 | Tool version: emby_dl 1.3.4*
+*Last updated: Sat 2026-11-21 | Tool version: emby_dl 1.3.5*

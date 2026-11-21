@@ -24,9 +24,9 @@
 - **Verified Downloads:** Direct mode matches the server's exact byte count; HLS mode verifies duration and records the exact remuxed size (source and container differ by design).
 - **Atomic Operations:** Downloads to `.part` files and renames only after verification — never leaving corrupt half-files.
 - **Range-Hang Resilient:** Emby 4.x servers often hang indefinitely on HTTP `Range:` headers. `emby-dl` uses smart probe-and-restart logic rather than hanging.
-- **Smart Series Resolution Cache:** Automatically caches series IDs locally from previous lookups and downloads, enabling instant 0.02-second lookups that bypass slow full-library searches and eliminate server search timeouts.
+- **Smart Series Resolution Cache:** Caches validated title→ID mappings locally (inspect with `cache list`, clear with `cache clear`), enabling instant 0.02-second lookups that bypass slow full-library searches and eliminate server search timeouts.
 - **Multi-Series Queue & Failure Rescheduling:** Download multiple series in one command, from a queue file (`-f`), or via persistent queues (`add/list/run`). Failed episodes are automatically rescheduled to the end of the queue.
-- **Universal `--series-id` Support:** Supported everywhere (single downloads, planning, queue files, persistent queue, watch, verify, list) to bypass name ambiguity and search latency.
+- **Universal `--series-id` Support:** A complete selector (no name needed) everywhere — single downloads, planning, queue files, persistent queue, watch, verify, list. Bare specs after the ID parse as specs; numeric/GUID positional IDs work when the server confirms them.
 - **Interactive Telegram Bot:** Two-way bot commands (`/status`, `/queue`, `/help`, `/ping`), live remaining time (`ETA`), and accurate queue progress counters.
 - **Token Secrecy:** Secrets are passed to curl via owner-only configuration files (`-K`), keeping tokens out of `ps aux`, process tables, and command line histories.
 - **System Doctor:** Built-in `doctor` diagnostic command checks curl, permissions, disk reserves, dataset consistency, and server connectivity.
@@ -173,6 +173,23 @@ emby-dl download "Black Clover" S2 all
 emby-dl "Black Clover" S2 E1 --source max
 ```
 
+### 5b. Select by Series ID
+
+The ID is a complete selector — no dummy name is required, and bare specs after it are parsed as specs:
+
+```bash
+emby-dl plan --series-id 267519 S1 E24        # preview, ID only
+emby-dl --series-id 267519 S1 E24             # download, ID only
+emby-dl list --series-id 267519               # list seasons
+emby-dl verify --series-id 267519             # verify only this series
+emby-dl watch --series-id 267519 --once
+emby-dl 267519 S1 E24                         # numeric/GUID positional ID
+emby-dl cache list                            # inspect cached name -> ID entries
+emby-dl cache clear                           # clear the cache (dataset untouched)
+```
+
+When both a name and ID are given, the ID wins; a warning is printed if the name belongs to a different series.
+
 ### 6. Multi-Series Queue Support (`queue` and `-f / --file`)
 
 Download, plan, and automate multiple series in a single command, from a queue file, or using a persistent queue. Failed episodes are automatically rescheduled to the end of the queue so transfers never halt.
@@ -183,7 +200,8 @@ Download, plan, and automate multiple series in a single command, from a queue f
 emby-dl queue "Show A" "S1 E1-5" "Show B" "all" "Show C" "S2E3-7" --json
 # ';' works too, but MUST be quoted in bash/PowerShell (unquoted ';' splits the command).
 emby-dl queue "Show A" S1 E1-5 ';' "Show B" all ';' "Show C" S2 E1-5 --json
-emby-dl queue "Show A" S1 -- "Show B" all               # Double-dash delimiter
+# '--' also separates groups, but all options must precede it (an option after it exits 4):
+emby-dl queue --json "Show A" S1 E1-5 -- "Show B" all
 emby-dl download "Show A, Show B, Show C"               # Comma-separated with download
 
 # 2. File-Based Batch Queues (-f / --file)
@@ -304,6 +322,7 @@ ETA: 00:49
 | `search` | Search for series by title. |
 | `list` | List seasons and episode counts for a series. |
 | `auth` | Check server and token health (`--reset-caps` clears cached capabilities). |
+| `cache` | `list` cached name→ID entries or `clear` the series cache file. |
 | `login` | Authenticate with username and password to store a fresh token. |
 | `config` | Display active configuration with secrets masked. |
 

@@ -292,6 +292,7 @@ Manual fallback: log into the Emby web UI → DevTools → Application → Local
 | `search` | find series by name |
 | `list` | seasons and episode counts |
 | `config` | show active config with secrets masked |
+| `cache` | `list` cached name→ID entries or `clear` the series cache file |
 | `auth` | check server and token health (`--reset-caps` clears cached capabilities) |
 | `login` | authenticate and store a token |
 
@@ -385,6 +386,10 @@ For example, the home server returns:
 The tool **refuses to guess** and exits `4`, listing all candidates. When you provide `--series-id`,
 it bypasses full-library search entirely, querying `/Items/{id}` directly in **0.03 seconds**.
 
+The ID always wins over a supplied name. If the name clearly belongs to a different series, a
+warning is printed to stderr and the ID is still used. `--series-id` is also a **complete selector**
+since v1.3.5: no dummy name is required, and bare spec tokens after the ID are parsed as specs.
+
 #### 3.4.1 Universal `--series-id` Support Across All Input Patterns
 
 `--series-id` is a first-class citizen supported in every input mode:
@@ -393,16 +398,21 @@ it bypasses full-library search entirely, querying `/Items/{id}` directly in **0
 # 1. Single Download / Bare Form
 emby-dl "Black Clover" S2 E3 --series-id 276491
 emby-dl download "Black Clover" all --series-id 276491
+emby-dl download --series-id 267519 S1 E24         # ID-only; bare specs are specs
+emby-dl 267519 S1 E24                              # numeric/GUID positional treated as ID
 
 # 2. Dry-Run Planning
 emby-dl plan "Black Clover" all --series-id 276491
+emby-dl plan --series-id 267519 S1 E24
 
 # 3. Persistent Queue Management
 emby-dl queue add "Black Clover" S1 --series-id 276491
 emby-dl queue add "Attack on Titan" S4 --series-id 12345 --source max
+emby-dl queue add --series-id 267519 S1            # stores canonical server name
 
 # 4. Direct Multi-Series CLI Queue
 emby-dl queue "Show A" S1 --series-id 111 ';' "Show B" all --series-id 222
+emby-dl queue plan --series-id 267519 S1 E24
 
 # 5. Queue Text Files (-f / --file)
 # Inline --series-id can be specified directly on any line:
@@ -411,8 +421,11 @@ emby-dl queue "Show A" S1 --series-id 111 ';' "Show B" all --series-id 222
 
 # 6. Maintenance & Inspection Commands
 emby-dl list "Black Clover" --series-id 276491
+emby-dl list --series-id 267519
 emby-dl verify "Black Clover" --series-id 276491 --fix
+emby-dl verify --series-id 267519 --fix            # checks only that series
 emby-dl watch "Black Clover" --series-id 276491 --interval 600
+emby-dl watch --series-id 267519 --once
 ```
 
 #### 3.4.2 Automatic Smart Series Resolution Cache (`SeriesCache`)
@@ -429,17 +442,22 @@ To ensure maximum performance without requiring users to manually look up and sp
    the local cache first. If found, it verifies the cached ID with a lightweight `/Items/{id}`
    call in **0.02 seconds**, completely skipping the heavy, database-wide `/Items?SearchTerm=...`
    scan on the server.
-3. **Continuous Self-Learning:**
-   Whenever any series is resolved (via search or explicit `--series-id`), the mapping
-   `normalized_name -> series_id` is automatically committed to `.emby_series_cache.json`.
-   Subsequent commands resolve instantly with zero search overhead.
+3. **Validated Self-Learning:**
+   Whenever a series is resolved, only validated mappings are committed to
+   `.emby_series_cache.json`: the server's canonical title, plus the query when it exactly
+   matches that title or is the ID itself. Junk names supplied alongside `--series-id` are
+   never cached, so they cannot become silent future matches.
 4. **Search Timeout Immunity:**
    Because Emby 4.x servers under transcode load can stall or timeout on full-text search queries,
    the Smart Cache eliminates the root cause of search timeouts for all known series.
+5. **Inspect and Clear:**
+   `emby-dl cache list --json` shows all cached name→ID entries; `emby-dl cache clear --json`
+   deletes only the cache file (the downloaded dataset is untouched).
 
 Resolution Rules:
 
 - `--series-id` specified → verify item is Series and use directly (0.03s)
+- Numeric/GUID name positional → try `/Items/{id}` first; use it only if the server confirms a Series, otherwise search by name
 - Name cached locally → verify cached ID and use directly (0.02s)
 - Exactly one exact name match on server → use it and cache for future runs
 - Exactly one search result on server → use it and cache for future runs
@@ -506,8 +524,9 @@ emby-dl queue "فنون سارا The Art of Sarah" "The Flower of Evil - زهر�
 # ';' is also supported as an explicit delimiter, but MUST be quoted:
 emby-dl queue "Show A" S1 ';' "Show B" all ';' "Show C" S2 E1-5
 
-# Double-dash '--' can also be used as a delimiter between series
-emby-dl queue "Show A" S1 E1-5 -- "Show B" all -- "Show C" S2
+# '--' separates series groups; put ALL options before it:
+emby-dl queue --json "Show A" S1 E1-5 -- "Show B" all
+# An option after '--' is rejected with exit 4; prefer quoted ';' for groups.
 
 # Comma-separated list with 'download' command
 emby-dl download "Show A, Show B, Show C"
@@ -850,7 +869,7 @@ Schema v3 keys by `series_id` and records exact byte size, season/episode IDs, s
       "size_mb": 559,
       "container": "mkv",
       "attempts": 1,
-      "tool_version": "1.3.4",
+      "tool_version": "1.3.5",
       "duration_minutes": 0.42,
       "downloaded_at": "2026-11-06 10:13"
     }
@@ -1024,6 +1043,8 @@ own "not found" messages are explicit.
 | `verify` reports `size_mismatch` for HLS files | the file no longer matches either the server size or the recorded remux size → rerun `verify --fix`; healthy HLS entries now report `verified_against: recorded` |
 | a `D:\...` folder appears on Linux/macOS | older builds treated the Windows path as relative. Current builds reject it with exit `3`; set a POSIX path or pass `--downloads-dir`. |
 | `queue ... ; ...` runs only the first series | the shell consumed the semicolon → quote `';'` or use quoted spec tokens with no delimiter. |
+| exit `4` with "must precede `--`" | an option appeared after the `--` group separator → move all options before `--`, or use quoted `';'`. |
+| a junk name keeps resolving after `--series-id` | a stale pre-v1.3.5 cache entry → `emby-dl cache clear` then rerun. |
 | `queue` exits `4` with "unresolved or invalid queue items" | a token was treated as a series name (often a quoted spec without a preceding series) → fix the args; nothing was downloaded. |
 
 ---

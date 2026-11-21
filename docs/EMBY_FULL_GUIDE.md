@@ -11,7 +11,7 @@ Read this together with [`tools/README.md`](../tools/README.md) (the concise too
 reference) and [`SKILL.md`](../SKILL.md) (the autonomous agent operational skill).
 This document is the "why" behind every "what".
 
-> **Current tool version:** `emby_dl 1.3.4` (2026-11-20). Adds official multi-series
+> **Current tool version:** `emby_dl 1.3.5` (2026-11-21). Adds official multi-series
 > queue management (`emby-dl queue`), persistent queue storage, text-file batch queues (`-f`),
 > Smart Series Resolution Cache (`SeriesCache` with 0.02s lookups), multi-level failure
 > rescheduling (per-file retries, intra-series queue re-ordering, queue sweep pass),
@@ -244,7 +244,8 @@ During the download of *اخواتي*, episodes 12 and 13 encountered a transien
 - **Problem:** When Emby is under transcode load, executing `GET /Items?SearchTerm=...` scans the entire database and frequently exceeds 20 seconds, throwing `ServerError: timed out`.
 - **Solution:** `SeriesCache` stores `<downloads>/.emby_series_cache.json` and auto-seeds from `downloaded_dataset.json`.
 - **Behavior:** When resolving any series, the cache is checked first. If matched, it verifies the ID via `/Items/{id}` directly in **0.02 seconds**, completely eliminating full-library search queries and search timeouts.
-- **Universal Input Support:** `--series-id <id>` is accepted across all input modes (single CLI downloads, dry-run `plan`, `queue add`, direct queue arguments, and inline within queue text files).
+- **Validated writes only (v1.3.5):** only the server's canonical title and the ID itself are cached. A junk name supplied with `--series-id` is never stored, eliminating the "cache poisoning" defect from the 2026-11-14 reports. Inspect with `cache list --json`, clear with `cache clear --json` (the dataset is untouched).
+- **Universal Input Support:** `--series-id <id>` is accepted across all input modes (single CLI downloads, dry-run `plan`, `queue add`, direct queue arguments, and inline within queue text files). Since v1.3.5 it is also a **complete selector**: `plan --series-id 267519 S1 E24` needs no name, bare specs after the ID parse as specs, and a numeric/GUID positional is used as an ID only when the server confirms it is a Series. `verify --series-id` now filters the dataset to that one series.
 
 ---
 
@@ -308,11 +309,23 @@ When `notifications.telegram_bot_token` and `telegram_chat_id` are configured:
 15. **Filter queue progress by target series IDs** — simple `len(dataset)` counts past history rather than active queue progress.
 16. **HLS remux size differs from the server source size** — `verify` accepts the exact byte count recorded at download time for such entries (`verified_against: recorded`) instead of flagging a false `size_mismatch`. A real mismatch still means the file matches neither the server size nor the recorded size; run `verify --fix`.
 17. **A bare series in a queue means `all` missing episodes** — always pass an explicit spec when you only want a few. Quoted combined specs (`"S1 E24"`) are recognized; unresolved items abort the whole queue with exit `4` before any transfer.
-18. **Unquoted `;` is not portable** — bash and PowerShell treat it as a command separator. Use quoted series/spec tokens with no delimiter, quote `';'`, or use `--`.
+18. **Unquoted `;` is not portable** — bash and PowerShell treat it as a command separator. Use quoted series/spec tokens with no delimiter or quote `';'`. `--` also separates series groups, but all options must precede it; an option after `--` now exits `4` instead of being silently misparsed.
 
 ---
 
 ## 10. Change log
+
+### v1.3.5 — 2026-11-21 (Complete `--series-id` selector & cache hardening)
+
+Addresses the still-valid findings in the two 2026-11-14 `--series-id` reports.
+
+- **ID-only selection:** `plan`, `download`, `list`, `verify`, `watch`, `queue`, and `queue add` accept `--series-id` with no name token. Bare specs after the ID (`--series-id 267519 S1 E24`) parse as specs, not as a series name.
+- **Numeric/GUID positional IDs:** a lone all-digit or GUID token is tried as `/Items/{id}` and used only if the server confirms a Series; otherwise it stays a name search.
+- **Canonical queue storage:** `queue add` resolves an ID and persists the server's real title instead of a junk name. `verify --series-id` filters the dataset to that single series.
+- **Contradiction warning:** when a name and ID are both supplied, a clear stderr warning is emitted if the name belongs to another series; the ID still wins.
+- **Validated cache + `cache` command:** only canonical titles and the ID are cached; `cache list` / `cache clear` inspect and remove the file without touching the dataset.
+- **CLI hygiene:** options after `--` now exit `4` (previously silently misparsed), and the spec error text no longer advertises standalone `E<M>`.
+- **Fifteen regression tests** cover ID-only resolution, numeric fallback, contradiction warnings, ID-filtered verify, canonical queue names, validated cache writes, `cache list/clear`, late-option rejection, and the spec error text.
 
 ### v1.3.4 — 2026-11-20 (Queue fail-fast & parser hardening)
 
@@ -370,4 +383,4 @@ When `notifications.telegram_bot_token` and `telegram_chat_id` are configured:
 
 ---
 
-*Last verified: Fri 2026-11-20 (server 4.9.3.0, tool 1.3.4). Verified across 269 episodes and 147+ GiB.*
+*Last verified: Sat 2026-11-21 (server 4.9.3.0, tool 1.3.5). Verified across 269 episodes and 147+ GiB.*
