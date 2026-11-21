@@ -3754,10 +3754,15 @@ def parse_series_and_spec_line(line: str) -> Optional[QueueItem]:
     )
 
 
-def parse_queue_args(tokens: List[str]) -> List[QueueItem]:
+def parse_queue_args(tokens: List[str],
+                     series_id: Optional[str] = None) -> List[QueueItem]:
     """Parse a list of CLI tokens into a list of QueueItems."""
     if not tokens:
         return []
+
+    expanded_all = expand_spec_tokens(tokens)
+    if series_id and expanded_all and all(is_spec_token(tok) for tok in expanded_all):
+        return [QueueItem(series="", spec=expanded_all, series_id=str(series_id))]
 
     # Single argument containing comma or semicolon
     if len(tokens) == 1 and (";" in tokens[0] or "," in tokens[0]):
@@ -4399,18 +4404,31 @@ def cmd_queue(args: argparse.Namespace, config: Dict[str, Any],
     action = getattr(args, "action", None) or "run"
     tokens = getattr(args, "items", []) or []
     queue_file = getattr(args, "file", None)
+    series_id = getattr(args, "series_id", None)
+
+    def apply_series_id(items: List[QueueItem]) -> List[QueueItem]:
+        if series_id:
+            for it in items:
+                it.series_id = str(series_id)
+        return items
 
     # 1. Action: add
     if action == "add":
-        if not tokens:
-            raise UsageError("queue add requires a series name (e.g. emby-dl queue add 'Show' S1)")
-        items = parse_queue_args(tokens)
+        if not tokens and not series_id:
+            raise UsageError("queue add requires a series name or --series-id")
+        items = parse_queue_args(tokens, series_id)
+        if not items and series_id:
+            items = [QueueItem(series="", spec=["all"], series_id=str(series_id))]
         if not items:
             raise UsageError("Could not parse series name from arguments.")
         curr = load_persistent_queue(downloads_path)
         for it in items:
-            if getattr(args, "series_id", None):
-                it.series_id = args.series_id
+            if series_id:
+                it.series_id = str(series_id)
+            if it.series_id:
+                resolved = resolve_series_item(api, it.series, it.series_id)
+                it.series = resolved.get("Name") or it.series
+                it.series_id = str(resolved.get("Id") or it.series_id)
             if getattr(args, "source", None):
                 it.source = args.source
             curr.append(it)
@@ -4468,13 +4486,13 @@ def cmd_queue(args: argparse.Namespace, config: Dict[str, Any],
         if queue_file:
             queue.extend(load_queue_from_file(queue_file))
         if tokens:
-            queue.extend(parse_queue_args(tokens))
+            queue.extend(parse_queue_args(tokens, series_id))
         if not queue:
             queue = load_persistent_queue(downloads_path)
         if not queue:
             info("Queue is empty. Specify series or a file to plan.")
             return 0
-        return plan_queue(api, dataset, config, queue, json_output)
+        return plan_queue(api, dataset, config, apply_series_id(queue), json_output)
 
     # 6. Action: run or direct execution
     queue = []
@@ -4482,11 +4500,13 @@ def cmd_queue(args: argparse.Namespace, config: Dict[str, Any],
         queue.extend(load_queue_from_file(queue_file))
     if action not in ("run", "add", "list", "clear", "remove", "plan"):
         all_tokens = [action] + tokens
-        queue.extend(parse_queue_args(all_tokens))
+        queue.extend(parse_queue_args(all_tokens, series_id))
     elif tokens:
-        queue.extend(parse_queue_args(tokens))
+        queue.extend(parse_queue_args(tokens, series_id))
 
     is_persistent = False
+    if not queue and series_id:
+        queue = [QueueItem(series="", spec=["all"], series_id=str(series_id))]
     if not queue:
         queue = load_persistent_queue(downloads_path)
         is_persistent = True
@@ -4494,6 +4514,7 @@ def cmd_queue(args: argparse.Namespace, config: Dict[str, Any],
     if not queue:
         info("Queue is empty. Pass series names, use -f <file>, or add with 'emby-dl queue add'.")
         return 0
+    queue = apply_series_id(queue)
 
     progress_mode = "json" if json_output else (getattr(args, "progress", None) or "auto")
     if getattr(args, "notify", False):
@@ -4602,8 +4623,9 @@ def cmd_verify(args: argparse.Namespace, config: Dict[str, Any],
     dataset = DatasetManager(downloads_path)
 
     series_name = None
-    if getattr(args, "series", None):
-        series = api.resolve_series(args.series, getattr(args, "series_id", None))
+    if getattr(args, "series", None) or getattr(args, "series_id", None):
+        series = resolve_series_item(
+            api, getattr(args, "series", None), getattr(args, "series_id", None))
         series_name = series.get("Name")
     entries = dataset.entries(series_name)
 

@@ -1347,6 +1347,56 @@ class EmbyToolTest(unittest.TestCase):
         self.assertIn("Beta Show", res.stderr)
         self.assertIn("Alpha Show", res.stderr)
 
+    def test_verify_id_only_filters_dataset(self):
+        self.state["series"].append(
+            {"Id": "s2", "Name": "Beta Show", "Type": "Series",
+             "ProductionYear": 2021})
+        self.state["seasons"]["s2"] = [
+            {"Id": "se9", "IndexNumber": 1, "Name": "Season 1"}]
+        self.state["episodes"]["se9"] = [
+            make_episode("e91", 1, "Other", 20_000)]
+        self.state["payloads"]["e91"] = pattern_bytes(20_000, 9)
+
+        for show in ("Alpha Show", "Beta Show"):
+            result = self.run_tool(show, "S1", "E1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        res = self.run_tool("verify", "--series-id", "s2", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        report = self.last_json(res.stdout)
+        self.assertEqual(report["summary"]["checked"], 1)
+        self.assertEqual({item["series_name"] for item in report["items"]},
+                         {"Beta Show"})
+
+    def test_queue_add_stores_canonical_name(self):
+        res = self.run_tool("queue", "add", "junk", "S1",
+                            "--series-id", "s1", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        listing = self.run_tool("queue", "list", "--json")
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        items = self.last_json(listing.stdout)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["series"], "Alpha Show")
+        self.assertEqual(items[0]["series_id"], "s1")
+
+    def test_queue_id_only_spec_tokens(self):
+        planned = self.run_tool("queue", "plan", "--series-id", "s1",
+                                "S1", "E1", "--json")
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        payload = self.last_json(planned.stdout)
+        self.assertEqual(len(payload["queue_plans"]), 1)
+        self.assertEqual(payload["queue_plans"][0]["series"]["id"], "s1")
+        self.assertEqual(payload["summary"]["total_episodes"], 1)
+
+        added = self.run_tool("queue", "add", "--series-id", "s1",
+                              "S1", "E1", "--json")
+        self.assertEqual(added.returncode, 0, added.stderr)
+        listing = self.run_tool("queue", "list", "--json")
+        items = self.last_json(listing.stdout)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["series"], "Alpha Show")
+        self.assertEqual(items[0]["spec"], ["S1", "E1"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
