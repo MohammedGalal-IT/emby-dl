@@ -200,8 +200,8 @@ Download, plan, and automate multiple series in a single command, from a queue f
 emby-dl queue "Show A" "S1 E1-5" "Show B" "all" "Show C" "S2E3-7" --json
 # ';' works too, but MUST be quoted in bash/PowerShell (unquoted ';' splits the command).
 emby-dl queue "Show A" S1 E1-5 ';' "Show B" all ';' "Show C" S2 E1-5 --json
-# '--' also separates groups, but all options must precede it (an option after it exits 4):
-emby-dl queue --json "Show A" S1 E1-5 -- "Show B" all
+# ';' also separates groups; all options must precede any group separator:
+emby-dl queue --json "Show A" S1 E1-5 ';' "Show B" all
 emby-dl download "Show A, Show B, Show C"               # Comma-separated with download
 
 # 2. File-Based Batch Queues (-f / --file)

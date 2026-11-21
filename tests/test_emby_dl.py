@@ -1453,6 +1453,72 @@ class EmbyToolTest(unittest.TestCase):
         self.assertNotIn("E<M>, E<M>-<K>", error["error"])
         self.assertIn("S<N> E<M>", error["error"])
 
+    def test_id_only_quoted_combined_bare_spec(self):
+        res = self.run_tool("plan", "--series-id", "s1", "S1 E1", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        plan = self.last_json(res.stdout)
+        self.assertEqual(plan["series"]["id"], "s1")
+        self.assertEqual(plan["selection"],
+                         {"mode": "episodes", "season": 1, "low": 1,
+                          "high": None})
+
+    def test_id_only_writes_id_to_id_cache_alias(self):
+        res = self.run_tool("plan", "--series-id", "s1", "S1", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cache = json.loads(
+            (self.downloads / ".emby_series_cache.json").read_text(encoding="utf-8"))
+        self.assertEqual(cache["alpha show"], "s1")
+        self.assertEqual(cache["s1"], "s1")
+
+    def test_unknown_option_after_double_dash_rejected(self):
+        res = self.run_tool("queue", "plan", "Alpha Show", "S1", "--json",
+                            "--", "dummy", "--bogus")
+        self.assertEqual(res.returncode, 4, res.stdout + res.stderr)
+        error = self.last_json(res.stdout)
+        self.assertEqual(error["code"], 4)
+        self.assertIn("precede", error["error"].lower())
+        self.assertIn("--bogus", error["error"])
+
+    def test_queue_plan_numeric_id_as_name(self):
+        self.state["series"].append(
+            {"Id": "145073", "Name": "Gamma Show", "Type": "Series",
+             "ProductionYear": 2022})
+        self.state["seasons"]["145073"] = [
+            {"Id": "seg", "IndexNumber": 1, "Name": "Season 1"}]
+        self.state["episodes"]["seg"] = [
+            make_episode("eg1", 1, "Pilot", 10_000)]
+
+        res = self.run_tool("queue", "plan", "145073", "S1", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        payload = self.last_json(res.stdout)
+        self.assertEqual(payload["queue_plans"][0]["series"]["id"], "145073")
+
+    def test_queue_contradiction_warns(self):
+        (self.downloads / ".emby_series_cache.json").write_text(
+            json.dumps({"Beta Show": "s2"}), encoding="utf-8")
+
+        res = self.run_tool("queue", "plan", "Beta Show", "S1",
+                            "--series-id", "s1", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            self.last_json(res.stdout)["queue_plans"][0]["series"]["id"], "s1")
+        self.assertIn("Beta Show", res.stderr)
+        self.assertIn("Alpha Show", res.stderr)
+
+    def test_cache_clear_json_shape(self):
+        res = self.run_tool("cache", "clear", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.last_json(res.stdout), {"cleared": True})
+
+    def test_queue_add_id_only_defaults_to_all(self):
+        res = self.run_tool("queue", "add", "--series-id", "s1", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        listing = self.run_tool("queue", "list", "--json")
+        items = self.last_json(listing.stdout)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["series"], "Alpha Show")
+        self.assertEqual(items[0]["spec"], ["all"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

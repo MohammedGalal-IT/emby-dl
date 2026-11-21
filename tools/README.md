@@ -524,9 +524,9 @@ emby-dl queue "فنون سارا The Art of Sarah" "The Flower of Evil - زهر�
 # ';' is also supported as an explicit delimiter, but MUST be quoted:
 emby-dl queue "Show A" S1 ';' "Show B" all ';' "Show C" S2 E1-5
 
-# '--' separates series groups; put ALL options before it:
-emby-dl queue --json "Show A" S1 E1-5 -- "Show B" all
-# An option after '--' is rejected with exit 4; prefer quoted ';' for groups.
+# Use quoted ';' to separate groups; put ALL options before the first group.
+# ('--' also separates groups, but an option after it is rejected with exit 4.)
+emby-dl queue --json "Show A" S1 E1-5 ';' "Show B" all
 
 # Comma-separated list with 'download' command
 emby-dl download "Show A, Show B, Show C"

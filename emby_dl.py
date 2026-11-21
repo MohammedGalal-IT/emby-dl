@@ -863,6 +863,10 @@ class SeriesCache:
         cache = self._load()
         return cache.get(normalize_name(query))
 
+    def entries(self) -> Dict[str, str]:
+        """Return a snapshot of the validated name/ID mappings."""
+        return dict(self._load())
+
     def set(self, query: str, series_id: str) -> None:
         cache = self._load()
         norm = normalize_name(query)
@@ -883,7 +887,7 @@ class SeriesCache:
         """
         cache = self._load()
         sid = str(series_id)
-        keys = set()
+        keys = {normalize_name(sid)}  # ID→ID alias for ID-only lookups
         if canonical_name:
             keys.add(normalize_name(canonical_name))
         text = str(query or "").strip()
@@ -946,6 +950,10 @@ class EmbyAPI:
                 pass
         if not self.token:
             raise ConfigError("Missing access_token in configuration (run: emby_dl login --username ...)")
+
+    def cached_series_id(self, query: str) -> Optional[str]:
+        """Look up a previously validated name→ID mapping, if any."""
+        return self._series_cache.get(query) if self._series_cache else None
 
     # -- low-level ---------------------------------------------------------
 
@@ -3961,7 +3969,7 @@ def execute_queue(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
     # warning-and-continuing (bug report 2026-11-14).
     for item in queue:
         try:
-            series = api.resolve_series(item.series, item.series_id)
+            series = resolve_series_item(api, item.series, item.series_id)
             selection = parse_selection(item.spec)
             source_spec = parse_source_spec(item.source)
             plan = build_plan(api, dataset, config, series, selection,
@@ -4135,7 +4143,7 @@ def plan_queue(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
 
     for it in queue:
         try:
-            s = api.resolve_series(it.series, it.series_id)
+            s = resolve_series_item(api, it.series, it.series_id)
             plan = build_plan(api, dataset, config, s, parse_selection(it.spec),
                               resolve_unknown_sizes=True, source_spec=it.source,
                               include_specials=it.include_specials)
@@ -4199,9 +4207,15 @@ def _looks_like_series_id(token: Optional[str]) -> bool:
 
 def normalize_series_selection(series: Optional[str], spec: List[str],
                                series_id: Optional[str]) -> Tuple[Optional[str], List[str]]:
-    """With an explicit ID, a leading spec token is a spec, not a name."""
-    if series_id and series is not None and is_spec_token(str(series)):
-        return None, [str(series)] + list(spec or [])
+    """With an explicit ID, leading spec tokens are specs, not a name.
+
+    A quoted combined spec such as ``"S1 E1"`` arrives as one argv token, so
+    expand it before deciding whether the first positional is a series name.
+    """
+    if series_id and series is not None:
+        expanded = expand_spec_tokens([str(series)])
+        if expanded and all(is_spec_token(token) for token in expanded):
+            return None, expanded + list(spec or [])
     return series, list(spec or [])
 
 
@@ -4228,7 +4242,7 @@ def resolve_series_item(api: EmbyAPI, series: Optional[str],
     if not explicit_id:
         return api.resolve_series(query)
 
-    cached_before = api._series_cache.get(query) if api._series_cache else None
+    cached_before = api.cached_series_id(query)
     item = api.resolve_series(query, explicit_id)
     canonical = str(item.get("Name") or "")
     if query and normalize_name(query) != normalize_name(canonical):
@@ -5143,15 +5157,15 @@ def cmd_cache(args: argparse.Namespace, config: Dict[str, Any],
     cache = SeriesCache(get_downloads_path(config))
     action = getattr(args, "action", None) or "list"
     if action == "clear":
-        count = len(cache._load())
+        count = len(cache.entries())
         cache.clear()
         if json_output:
-            emit_json({"cleared": True, "removed": count})
+            emit_json({"cleared": True})
         else:
             info(f"Cleared series cache ({count} entries).")
         return 0
 
-    entries = dict(cache._load())
+    entries = cache.entries()
     if json_output:
         emit_json({"entries": entries})
     else:
@@ -5524,6 +5538,13 @@ def _missing_option_value(argv: List[str], index: int) -> bool:
     return following in KNOWN_FLAGS
 
 
+def _option_flag_name(token: str) -> Optional[str]:
+    """Return the flag name for an option-shaped token, else None."""
+    if token.startswith("-") and token != "-":
+        return token.split("=", 1)[0]
+    return None
+
+
 def normalize_argv(argv: List[str]) -> List[str]:
     """Canonicalise argv for argparse.
 
@@ -5546,17 +5567,16 @@ def normalize_argv(argv: List[str]) -> List[str]:
         if token == "--":
             trailing = argv[index + 1:]
             for trailing_token in trailing:
-                if trailing_token.startswith("-") and trailing_token != "-":
-                    flag_name = trailing_token.split("=", 1)[0]
-                    if flag_name in KNOWN_FLAGS:
-                        raise UsageError(
-                            f"Option {flag_name} must precede '--'; options "
-                            "after '--' cannot be parsed. Nothing was done."
-                        )
+                flag_name = _option_flag_name(trailing_token)
+                if flag_name:
+                    raise UsageError(
+                        f"Option {flag_name} must precede '--'; options "
+                        "after '--' cannot be parsed. Nothing was done."
+                    )
             positionals.extend(trailing)
             break
-        if token.startswith("-") and token != "-":
-            name = token.split("=", 1)[0]
+        name = _option_flag_name(token)
+        if name:
             has_inline_value = "=" in token
             needs_value = name in ALL_VALUE_FLAGS and not has_inline_value
             if needs_value and _missing_option_value(argv, index):
