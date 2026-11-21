@@ -872,6 +872,44 @@ class SeriesCache:
         except Exception:
             pass
 
+    def set_match(self, query: str, series_id: str,
+                  canonical_name: str) -> None:
+        """Persist only validated aliases for a resolved series.
+
+        Only the server's canonical title, plus a query that is exactly that
+        title or the ID itself, may be cached. Arbitrary junk names supplied
+        alongside ``--series-id`` are never written, so they cannot become a
+        silent future match.
+        """
+        cache = self._load()
+        sid = str(series_id)
+        keys = set()
+        if canonical_name:
+            keys.add(normalize_name(canonical_name))
+        text = str(query or "").strip()
+        if text and (normalize_name(text) == normalize_name(canonical_name)
+                     or text == sid):
+            keys.add(normalize_name(text))
+        changed = False
+        for key in keys:
+            if cache.get(key) != sid:
+                cache[key] = sid
+                changed = True
+        if changed:
+            try:
+                atomic_write_json(self.path, cache, mode=0o600)
+            except Exception:
+                pass
+
+    def clear(self) -> None:
+        """Delete the cached name→ID file; the dataset is left untouched."""
+        self._cache = {}
+        try:
+            if os.path.exists(self.path):
+                os.unlink(self.path)
+        except OSError:
+            pass
+
 
 # =============================================================================
 # EMBY API CLIENT
@@ -1131,9 +1169,7 @@ class EmbyAPI:
             if item.get("Type") and item.get("Type") != "Series":
                 raise UsageError(f"Item {series_id} is not a Series (type={item.get('Type')})")
             if self._series_cache and item.get("Name"):
-                self._series_cache.set(item["Name"], str(series_id))
-                if query:
-                    self._series_cache.set(query, str(series_id))
+                self._series_cache.set_match(query, str(series_id), item["Name"])
             return item
 
         # 2. Check local series cache & dataset (instant 0.02s lookup)
@@ -1166,9 +1202,8 @@ class EmbyAPI:
 
         if resolved_item:
             if self._series_cache and resolved_item.get("Id"):
-                self._series_cache.set(query, str(resolved_item["Id"]))
-                if resolved_item.get("Name"):
-                    self._series_cache.set(resolved_item["Name"], str(resolved_item["Id"]))
+                self._series_cache.set_match(
+                    query, str(resolved_item["Id"]), resolved_item.get("Name", ""))
             return resolved_item
 
         lines = []
@@ -5102,6 +5137,32 @@ def cmd_config(args: argparse.Namespace, config: Dict[str, Any],
     return 0
 
 
+def cmd_cache(args: argparse.Namespace, config: Dict[str, Any],
+              json_output: bool) -> int:
+    cache = SeriesCache(get_downloads_path(config))
+    action = getattr(args, "action", None) or "list"
+    if action == "clear":
+        count = len(cache._load())
+        cache.clear()
+        if json_output:
+            emit_json({"cleared": True, "removed": count})
+        else:
+            info(f"Cleared series cache ({count} entries).")
+        return 0
+
+    entries = dict(cache._load())
+    if json_output:
+        emit_json({"entries": entries})
+    else:
+        if not entries:
+            info("Series cache is empty.")
+        else:
+            info(f"Series cache ({len(entries)} entries):")
+            for name, sid in sorted(entries.items()):
+                info(f"  {name}\t{sid}")
+    return 0
+
+
 def cmd_auth(args: argparse.Namespace, config: Dict[str, Any],
              json_output: bool) -> int:
     api = make_api(config)
@@ -5438,7 +5499,7 @@ def cmd_doctor(args: argparse.Namespace, config: Dict[str, Any],
 
 KNOWN_COMMANDS = {
     "search", "list", "dataset", "config", "download", "plan", "status",
-    "verify", "watch", "auth", "login", "doctor", "init", "queue",
+    "verify", "watch", "auth", "login", "doctor", "init", "queue", "cache",
 }
 GLOBAL_VALUE_FLAGS = {"--config", "-c", "--downloads-dir"}
 GLOBAL_BOOL_FLAGS = {"--json"}
@@ -5821,6 +5882,11 @@ Subcommand Help:
     config = sub.add_parser("config", help="Show configuration (secrets hidden)")
     add_json(config)
 
+    cache_cmd = sub.add_parser("cache", help="Inspect or clear the series-name cache")
+    cache_cmd.add_argument("action", nargs="?", choices=["list", "clear"],
+                           default="list")
+    add_json(cache_cmd)
+
     auth = sub.add_parser("auth", help="Check server and token health")
     auth.add_argument("action", nargs="?", choices=["check"], default="check")
     auth.add_argument("--reset-caps", action="store_true",
@@ -5910,6 +5976,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_list(args, config, json_output)
         if args.command == "config":
             return cmd_config(args, config, json_output)
+        if args.command == "cache":
+            return cmd_cache(args, config, json_output)
         if args.command == "auth":
             return cmd_auth(args, config, json_output)
         if args.command == "doctor":

@@ -1397,6 +1397,43 @@ class EmbyToolTest(unittest.TestCase):
         self.assertEqual(items[0]["series"], "Alpha Show")
         self.assertEqual(items[0]["spec"], ["S1", "E1"])
 
+    def test_cache_writes_only_validated_names(self):
+        res = self.run_tool("plan", "junk", "S1",
+                            "--series-id", "s1", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cache_path = self.downloads / ".emby_series_cache.json"
+        self.assertTrue(cache_path.exists())
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        self.assertEqual(cache.get("alpha show"), "s1")
+        self.assertNotIn("junk", cache)
+
+    def test_cache_list_clear_and_no_misresolution(self):
+        (self.downloads / "downloaded_dataset.json").write_text(
+            json.dumps({"version": 3, "downloads": [], "total_episodes": 0}),
+            encoding="utf-8")
+        cache_path = self.downloads / ".emby_series_cache.json"
+        cache_path.write_text(json.dumps({"junk": "s1"}), encoding="utf-8")
+
+        listed = self.run_tool("cache", "list", "--json")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(self.last_json(listed.stdout)["entries"]["junk"], "s1")
+
+        cleared = self.run_tool("cache", "clear", "--json")
+        self.assertEqual(cleared.returncode, 0, cleared.stderr)
+        self.assertTrue(self.last_json(cleared.stdout)["cleared"])
+        self.assertFalse(cache_path.exists())
+        self.assertTrue((self.downloads / "downloaded_dataset.json").exists())
+
+        resolved = self.run_tool("plan", "junk", "S1", "--json")
+        self.assertEqual(resolved.returncode, 2, resolved.stderr)
+
+    def test_cache_command_not_implicit_download(self):
+        res = self.run_tool("cache", "list", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        payload = self.last_json(res.stdout)
+        self.assertIn("entries", payload)
+        self.assertEqual(self.state["stream_requests"], [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
