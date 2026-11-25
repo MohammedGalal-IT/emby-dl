@@ -895,15 +895,17 @@ class SeriesCache:
     known series IDs locally. Automatically seeds from downloaded_dataset.json.
     """
 
-    def __init__(self, downloads_path: str):
+    def __init__(self, downloads_path: str, server_url: str = ""):
         self.downloads_path = downloads_path
         self.path = os.path.join(downloads_path, SERIES_CACHE_NAME)
+        self.server_key = str(server_url or "").strip().rstrip("/").lower()
         self._cache: Optional[Dict[str, str]] = None
+        self._raw_data: Optional[Dict[str, Any]] = None
 
-    def _load(self) -> Dict[str, str]:
-        if self._cache is not None:
-            return self._cache
-        cache: Dict[str, str] = {}
+    def _load_raw(self) -> Dict[str, Any]:
+        if self._raw_data is not None:
+            return self._raw_data
+        raw: Dict[str, Any] = {}
         d_path = os.path.join(self.downloads_path, "downloaded_dataset.json")
         if os.path.exists(d_path):
             try:
@@ -912,8 +914,14 @@ class SeriesCache:
                 for entry in d_data.get("downloads", []):
                     s_name = entry.get("series_name")
                     s_id = entry.get("series_id")
+                    m_url = str(entry.get("mirror_url") or "").strip().rstrip("/").lower()
                     if s_name and s_id:
-                        cache[normalize_name(s_name)] = str(s_id)
+                        norm_s = normalize_name(s_name)
+                        if m_url:
+                            srv_map = raw.setdefault("__servers__", {}).setdefault(m_url, {})
+                            srv_map[norm_s] = str(s_id)
+                        else:
+                            raw[norm_s] = str(s_id)
             except Exception:
                 pass
         if os.path.exists(self.path):
@@ -922,11 +930,43 @@ class SeriesCache:
                     data = json.load(handle)
                 if isinstance(data, dict):
                     for k, v in data.items():
-                        cache[normalize_name(k)] = str(v)
+                        if k == "__servers__" and isinstance(v, dict):
+                            servers_out = raw.setdefault("__servers__", {})
+                            for srv_k, srv_map in v.items():
+                                if isinstance(srv_map, dict):
+                                    target = servers_out.setdefault(str(srv_k).strip().rstrip("/").lower(), {})
+                                    for sk, sv in srv_map.items():
+                                        target[normalize_name(sk)] = str(sv)
+                        elif v is not None and not isinstance(v, dict):
+                            raw[normalize_name(k)] = str(v)
             except Exception:
                 pass
-        self._cache = cache
+        self._raw_data = raw
+        return self._raw_data
+
+    def _load(self) -> Dict[str, str]:
+        if self._cache is not None:
+            return self._cache
+        raw = self._load_raw()
+        merged: Dict[str, str] = {
+            k: str(v)
+            for k, v in raw.items()
+            if k != "__servers__" and not isinstance(v, dict)
+        }
+        if self.server_key:
+            srv_map = (raw.get("__servers__") or {}).get(self.server_key)
+            if isinstance(srv_map, dict):
+                merged.update({k: str(v) for k, v in srv_map.items()})
+        self._cache = merged
         return self._cache
+
+    def _write_raw(self) -> None:
+        if self._raw_data is None:
+            return
+        try:
+            atomic_write_json(self.path, self._raw_data, mode=0o600)
+        except Exception:
+            pass
 
     def get(self, query: str) -> Optional[str]:
         cache = self._load()
@@ -937,13 +977,16 @@ class SeriesCache:
         return dict(self._load())
 
     def set(self, query: str, series_id: str) -> None:
+        raw = self._load_raw()
         cache = self._load()
         norm = normalize_name(query)
-        cache[norm] = str(series_id)
-        try:
-            atomic_write_json(self.path, cache, mode=0o600)
-        except Exception:
-            pass
+        sid = str(series_id)
+        cache[norm] = sid
+        if self.server_key:
+            raw.setdefault("__servers__", {}).setdefault(self.server_key, {})[norm] = sid
+        if norm not in raw:
+            raw[norm] = sid
+        self._write_raw()
 
     def set_match(self, query: str, series_id: str,
                   canonical_name: str) -> None:
@@ -954,6 +997,7 @@ class SeriesCache:
         alongside ``--series-id`` are never written, so they cannot become a
         silent future match.
         """
+        raw = self._load_raw()
         cache = self._load()
         sid = str(series_id)
         keys = {normalize_name(sid)}  # ID→ID alias for ID-only lookups
@@ -964,19 +1008,28 @@ class SeriesCache:
                      or text == sid):
             keys.add(normalize_name(text))
         changed = False
+        srv_map = (
+            raw.setdefault("__servers__", {}).setdefault(self.server_key, {})
+            if self.server_key
+            else None
+        )
         for key in keys:
             if cache.get(key) != sid:
                 cache[key] = sid
                 changed = True
+            if srv_map is not None and srv_map.get(key) != sid:
+                srv_map[key] = sid
+                changed = True
+            if key not in raw or (srv_map is None and raw.get(key) != sid):
+                raw[key] = sid
+                changed = True
         if changed:
-            try:
-                atomic_write_json(self.path, cache, mode=0o600)
-            except Exception:
-                pass
+            self._write_raw()
 
     def clear(self) -> None:
         """Delete the cached name→ID file; the dataset is left untouched."""
         self._cache = {}
+        self._raw_data = {}
         try:
             if os.path.exists(self.path):
                 os.unlink(self.path)
@@ -1001,7 +1054,7 @@ class EmbyAPI:
         self.api_retries = int(self.settings.get("api_retries", 3))
         try:
             dl_path = get_downloads_path(config)
-            self._series_cache = SeriesCache(dl_path)
+            self._series_cache = SeriesCache(dl_path, server_url=self.server_url)
         except Exception:
             self._series_cache = None
         if not self.server_url:
@@ -1488,9 +1541,13 @@ class DatasetManager:
             return False
         entry_id = str(entry.get("series_id") or "")
         wanted_id = str(series_id or "")
-        if wanted_id and entry_id:
-            return entry_id == wanted_id
-        return normalize_name(entry.get("series_name", "")) == normalize_name(series_name)
+        if wanted_id and entry_id and entry_id == wanted_id:
+            return True
+        entry_name = normalize_name(entry.get("series_name", ""))
+        wanted_name = normalize_name(series_name)
+        if entry_name and wanted_name:
+            return entry_name == wanted_name
+        return False
 
     def find_entry(self, series_name: str, season: int, episode: int,
                    series_id: str = "") -> Optional[Dict[str, Any]]:
@@ -1563,11 +1620,11 @@ class DatasetManager:
 
     @staticmethod
     def _identity(entry: Dict[str, Any]) -> Tuple[str, int, int]:
-        """Stable identity: series id when known, normalized name otherwise."""
+        """Stable identity: normalized series name (matching disk path) or series id."""
         series_id = str(entry.get("series_id") or "")
         name_key = normalize_name(entry.get("series_name", ""))
         return (
-            series_id or name_key,
+            name_key or series_id,
             int(entry.get("season_number") or 0),
             int(entry.get("episode_number") or 0),
         )
@@ -1688,14 +1745,28 @@ class DatasetManager:
             if current is None:
                 best[identity] = entry
                 continue
-            current_on_disk = os.path.exists(self.disk_path(current))
-            entry_on_disk = os.path.exists(self.disk_path(entry))
+            cur_path = self.disk_path(current)
+            ent_path = self.disk_path(entry)
+            current_on_disk = os.path.exists(cur_path)
+            entry_on_disk = os.path.exists(ent_path)
+            cur_disk_bytes = os.path.getsize(cur_path) if current_on_disk else None
+            ent_disk_bytes = os.path.getsize(ent_path) if entry_on_disk else None
+            entry_matches_disk = bool(
+                entry_on_disk and ent_disk_bytes is not None
+                and parse_int(entry.get("size_bytes")) == ent_disk_bytes
+            )
+            current_matches_disk = bool(
+                current_on_disk and cur_disk_bytes is not None
+                and parse_int(current.get("size_bytes")) == cur_disk_bytes
+            )
             entry_rank = (
+                entry_matches_disk,
                 entry_on_disk,
                 str(entry.get("downloaded_at") or ""),
                 int(entry.get("size_bytes") or 0),
             )
             current_rank = (
+                current_matches_disk,
                 current_on_disk,
                 str(current.get("downloaded_at") or ""),
                 int(current.get("size_bytes") or 0),
@@ -2408,8 +2479,26 @@ def _episode_status(dataset: DatasetManager, downloads_path: str, series_name: s
     disk_size = os.path.getsize(dest) if on_disk else None
     recorded_size = parse_int((recorded or {}).get("size_bytes"))
     recorded_source = str((recorded or {}).get("media_source_id") or "")
-    source_changed = bool(recorded and source_id and recorded_source
-                          and recorded_source != source_id)
+    recorded_ep = str((recorded or {}).get("episode_id") or "")
+    cur_ep = str(episode.get("Id") or "")
+    recorded_series = str((recorded or {}).get("series_id") or "")
+    same_db_item = (
+        (not recorded_ep or not cur_ep or recorded_ep == cur_ep)
+        and (not recorded_series or not series_id or recorded_series == series_id)
+    )
+    if same_db_item:
+        source_changed = bool(recorded and source_id and recorded_source
+                              and recorded_source != source_id)
+    else:
+        rec_idx = parse_int((recorded or {}).get("source_index"))
+        rec_name = normalize_name((recorded or {}).get("source_name", ""))
+        cur_name = normalize_name(source_name)
+        source_changed = bool(
+            recorded and (
+                (rec_idx and source_index and rec_idx != int(source_index))
+                or (rec_name and cur_name and rec_name != cur_name)
+            )
+        )
 
     # A remuxed file (e.g. HLS -> MKV) legitimately differs in size from the
     # server's source. Trust the dataset when it recorded that exact size.
@@ -5281,6 +5370,53 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                     round_str = f" [retry round {attempt_round}]" if attempt_round > 1 else ""
                     info(f"--- [{attempted_counter}/{len(items)}] {describe_item(item)}{round_str} ---")
 
+                def _retarget_item(target_api: EmbyAPI, target_item: Dict[str, Any]) -> Dict[str, Any]:
+                    ep_id = str(target_item.get("episode_id") or "")
+                    if ep_id:
+                        try:
+                            existing = target_api.get_item(ep_id)
+                            if existing and int(existing.get("IndexNumber") or 0) == int(target_item["episode"]):
+                                return target_item
+                        except ToolError:
+                            pass
+                    try:
+                        s_item = target_api.resolve_series(series["name"])
+                        s_id = str(s_item.get("Id") or "")
+                        if not s_id:
+                            return target_item
+                        target_season = int(target_item["season"])
+                        target_ep = int(target_item["episode"])
+                        seasons_list = target_api.get_series_seasons(s_id)
+                        season_obj = next(
+                            (s for s in seasons_list if (parse_int(s.get("IndexNumber")) or 0) == target_season),
+                            None,
+                        )
+                        if not season_obj:
+                            return target_item
+                        eps_list = target_api.get_season_episodes(s_id, str(season_obj.get("Id") or ""))
+                        ep_obj = next(
+                            (e for e in eps_list if (parse_int(e.get("IndexNumber")) or 0) == target_ep),
+                            None,
+                        )
+                        if not ep_obj:
+                            return target_item
+                        src_spec = plan.get("source", "1")
+                        src_obj, src_idx = target_api.select_media_source(ep_obj, src_spec)
+                        updated = dict(target_item)
+                        updated["series_id"] = s_id
+                        updated["season_id"] = str(ep_obj.get("SeasonId") or season_obj.get("Id") or "")
+                        updated["episode_id"] = str(ep_obj.get("Id") or ep_id)
+                        if src_obj is not None:
+                            updated["media_source_id"] = str(src_obj.get("Id") or "")
+                            updated["source_index"] = int(src_idx)
+                            updated["source_name"] = str(src_obj.get("Name") or "")
+                            sz = target_api.source_size(src_obj)
+                            if sz:
+                                updated["size_bytes"] = sz
+                        return updated
+                    except ToolError:
+                        return target_item
+
                 auto_failover = bool(
                     mirror_manager is not None
                     and current_selection is not None
@@ -5303,6 +5439,8 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                         current_config = new_cfg
                         current_api = make_api(current_config)
                         engine = DownloadEngine(current_config, current_api, dataset)
+                if current_api is not api:
+                    item = _retarget_item(current_api, item)
                 tried_mirrors: Set[str] = set()
                 tried_urls: Set[str] = set()
                 tried_mgmt = False
@@ -5381,6 +5519,7 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                         current_config = new_config
                         current_api = make_api(current_config)
                         engine = DownloadEngine(current_config, current_api, dataset)
+                        item = _retarget_item(current_api, item)
                         default_fallback = False
                         if json_output:
                             emit_json_event(
@@ -5462,6 +5601,7 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                     current_config = new_config
                     current_api = make_api(current_config)
                     engine = DownloadEngine(current_config, current_api, dataset)
+                    item = _retarget_item(current_api, item)
 
                     next_label = next_mirror or "management server"
                     if json_output:

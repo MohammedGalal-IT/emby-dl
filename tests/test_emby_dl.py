@@ -3625,6 +3625,112 @@ class MirrorIntegrationTests(unittest.TestCase):
         self.assertEqual(ds["downloads"][0]["mirror_url"], srv1.url)
         self.assertIsNone(ds["downloads"][0]["measured_bps"])
 
+    def test_cross_mirror_different_series_ids_never_redownload(self):
+        srv_alt = self._new_server()
+        # Give srv_alt completely different Emby DB IDs for the same show & episodes
+        srv_alt.state["series"] = [
+            {"Id": "s1_alt", "Name": "Alpha Show", "Type": "Series", "ProductionYear": 2020},
+        ]
+        srv_alt.state["seasons"] = {
+            "s1_alt": [
+                {"Id": "se1_alt", "IndexNumber": 1, "Name": "Season 1"},
+            ],
+        }
+        srv_alt.state["episodes"] = {
+            "se1_alt": [
+                {
+                    "Id": "e11_alt",
+                    "IndexNumber": 1,
+                    "Name": "01",
+                    "Type": "Episode",
+                    "Path": "/media/e11_alt.mkv",
+                    "MediaSources": [{"Id": "mediasource_e11_alt", "Name": "01", "Container": "mkv", "Size": 60_000}],
+                },
+                {
+                    "Id": "e12_alt",
+                    "IndexNumber": 2,
+                    "Name": "02",
+                    "Type": "Episode",
+                    "Path": "/media/e12_alt.mkv",
+                    "MediaSources": [{"Id": "mediasource_e12_alt", "Name": "02", "Container": "mkv", "Size": 50_000}],
+                },
+            ],
+        }
+        srv_alt.state["payloads"] = {
+            "e11_alt": pattern_bytes(60_000, 9),
+            "e12_alt": pattern_bytes(50_000, 1),
+        }
+        srv_alt.state["source_payloads"] = {
+            "mediasource_e11_alt": pattern_bytes(60_000, 9),
+            "mediasource_e12_alt": pattern_bytes(50_000, 1),
+        }
+
+        # Step 1: Download S1 E1 from mgmt_server (series_id=s1), then simulate HLS remux size difference
+        res1 = self.run_tool("download", "Alpha Show", "S1", "E1", "--json")
+        self.assertEqual(res1.returncode, 0, res1.stderr + res1.stdout)
+        ep1_path = self.downloads_dir / "Alpha Show" / "Season 1" / "Alpha Show - S01E01.mkv"
+        hls_bytes = pattern_bytes(60_512, 7)
+        ep1_path.write_bytes(hls_bytes)
+        ds_data = self.read_dataset()
+        ds_data["downloads"][0]["size_bytes"] = len(hls_bytes)
+        ds_data["downloads"][0]["media_source_id"] = "mediasource_e11"
+        ds_data["downloads"][0]["source_index"] = 1
+        ds_data["downloads"][0]["source_name"] = "01"
+        self.dataset_path.write_text(json.dumps(ds_data), encoding="utf-8")
+
+        # Step 2: Switch default_mirror to srv_alt (different series_id s1_alt, episode_id e11_alt)
+        self.write_config(mirror_selection={"enabled": False, "default_mirror": "m_alt"})
+        self.add_mirror("m_alt", srv_alt.url, token="tok-alt", mode="direct", priority=1)
+
+        res2 = self.run_tool("download", "Alpha Show", "S1", "E1-2", "--json")
+        self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
+        summary2 = self.last_json(res2.stdout)
+        self.assertEqual(summary2["skipped"], 1)
+        self.assertEqual(summary2["downloaded"], 1)
+        self.assertFalse(any(ep == "e11_alt" for ep, _ in srv_alt.state["stream_requests"]))
+        self.assertEqual(ep1_path.read_bytes(), hls_bytes)
+
+        check_res = self.run_tool("dataset", "--check", "--json")
+        self.assertEqual(check_res.returncode, 0, check_res.stdout + check_res.stderr)
+
+        # Step 3: Legacy duplicate with differing series_ids is detected by check and resolved by dedupe keeping disk match
+        ds_dup = self.read_dataset()
+        stale_entry = dict(ds_dup["downloads"][0])
+        stale_entry["series_id"] = "s1_stale"
+        stale_entry["episode_id"] = "e11_stale"
+        stale_entry["size_bytes"] = 99_999
+        ds_dup["downloads"].append(stale_entry)
+        ds_dup["total_episodes"] = len(ds_dup["downloads"])
+        self.dataset_path.write_text(json.dumps(ds_dup), encoding="utf-8")
+
+        chk_dup = self.run_tool("dataset", "--check", "--json")
+        self.assertEqual(chk_dup.returncode, 1)
+        ded_res = self.run_tool("dataset", "--dedupe", "--json")
+        self.assertEqual(ded_res.returncode, 0, ded_res.stderr)
+        self.assertEqual(len(self.last_json(ded_res.stdout)["removed"]), 1)
+        self.assertEqual(self.run_tool("dataset", "--check", "--json").returncode, 0)
+
+        # Step 4: SeriesCache tracks per-server IDs independently & fallback retargets item IDs across mirrors
+        srv_alt.state["seasons"]["s1_alt"].append({"Id": "se2_alt", "IndexNumber": 2, "Name": "Season 2"})
+        srv_alt.state["episodes"]["se2_alt"] = [{
+            "Id": "e21_alt",
+            "IndexNumber": 1,
+            "Name": "S2 One",
+            "Type": "Episode",
+            "Path": "/media/e21_alt.mkv",
+            "MediaSources": [{"Id": "mediasource_e21_alt", "Name": "01", "Container": "mkv", "Size": 40_000}],
+        }]
+        srv_alt.state["http500"].add("e21_alt")
+        res_fb = self.run_tool("download", "Alpha Show", "S2", "E1", "--json")
+        self.assertEqual(res_fb.returncode, 0, res_fb.stderr + res_fb.stdout)
+        self.assertEqual(self.last_json(res_fb.stdout)["downloaded"], 1)
+        self.assertTrue(any(ep == "e21" for ep, _ in self.mgmt_server.state["stream_requests"]))
+        cache_raw = json.loads((self.downloads_dir / ".emby_series_cache.json").read_text(encoding="utf-8"))
+        servers_map = cache_raw.get("__servers__", {})
+        self.assertEqual(servers_map.get(srv_alt.url.lower(), {}).get("alpha show"), "s1_alt")
+        self.assertEqual(servers_map.get(self.mgmt_server.url.lower(), {}).get("alpha show"), "s1")
+
+
 
 
 class MirrorFailoverTests(unittest.TestCase):
