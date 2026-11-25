@@ -2648,7 +2648,7 @@ class MirrorManager:
             "enabled": bool(entry.get("enabled", True)),
             "priority": priority,
             "download_mode": _normalize_mirror_mode(
-                entry.get("download_mode"), default="hls"
+                entry.get("download_mode"), default=""
             ),
         }
 

@@ -1771,6 +1771,25 @@ class MirrorManagerUnitTests(unittest.TestCase):
         self.assertEqual(os.stat(mgr.registry_path).st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(mgr.state_path).st_mode & 0o777, 0o600)
 
+    def test_mirror_omitted_download_mode_inherits_base_mode(self):
+        emby_dl = self._emby()
+        cfg = self._base_config(enabled=True)
+        cfg["download_settings"]["download_mode"] = "direct"
+        mgr = emby_dl.MirrorManager(cfg)
+        mgr.save_mirrors([
+            {
+                "name": "m_inherit",
+                "server_url": "http://10.10.10.11:8096",
+                "username": "u1",
+                "access_token": "tok1",
+            },
+        ])
+        loaded = mgr.get_mirror("m_inherit")
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["download_mode"], "")
+        overlaid = emby_dl.overlay_mirror_config(cfg, loaded)
+        self.assertEqual(overlaid["download_settings"]["download_mode"], "direct")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
