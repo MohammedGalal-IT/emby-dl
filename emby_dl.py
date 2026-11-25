@@ -67,7 +67,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 try:
     import fcntl
@@ -2915,6 +2915,869 @@ class MirrorManager:
             return (best_name, True, f"+{gain_pct:.1f}% >= {threshold_pct:.0f}% threshold")
         return (active, False, "below_threshold")
 
+    def _local_now(self) -> datetime.datetime:
+        now_dt = self.now_fn()
+        if now_dt.tzinfo is not None:
+            now_dt = now_dt.astimezone().replace(tzinfo=None)
+        return now_dt
+
+    @staticmethod
+    def _sanitize_error(message: str, *secrets: str) -> str:
+        cleaned = str(message or "")
+        for secret in secrets:
+            if secret:
+                cleaned = cleaned.replace(secret, "***hidden***")
+        return cleaned
+
+    def _probe_api_config(self, mirror: Dict[str, Any],
+                          downloads_override: Optional[str] = None) -> Dict[str, Any]:
+        cfg = overlay_mirror_config(self.config, mirror)
+        dl_settings = cfg.setdefault(
+            "download_settings", copy.deepcopy(DEFAULT_CONFIG["download_settings"])
+        )
+        dl_settings["api_retries"] = 0
+        probe_timeout = max(1, int(self.settings.get("probe_timeout_seconds", 60)))
+        current_timeout = int(dl_settings.get("api_timeout_seconds", 60) or 60)
+        dl_settings["api_timeout_seconds"] = min(current_timeout, probe_timeout)
+        if downloads_override:
+            cfg["downloads_path"] = downloads_override
+        return cfg
+
+    def authenticate_mirror(self, mirror: Dict[str, Any],
+                            persist: bool = True) -> Tuple[bool, Optional[str]]:
+        name = str(mirror.get("name") or mirror.get("server_url") or "mirror")
+        server_url = str(mirror.get("server_url") or "").strip().rstrip("/")
+        if not server_url:
+            return (False, f"Mirror {name!r} is missing server_url")
+
+        orig_token = str(mirror.get("access_token") or "")
+        username = str(mirror.get("username") or "").strip()
+        user_id = str(mirror.get("user_id") or "")
+        server_id = str(mirror.get("server_id") or "")
+        token = orig_token
+        verified = False
+
+        if token:
+            try:
+                api = EmbyAPI(self._probe_api_config(mirror))
+                user_info = api.get_user()
+                verified = True
+                if user_info.get("Id"):
+                    user_id = str(user_info["Id"])
+                if user_info.get("ServerId") and not server_id:
+                    server_id = str(user_info["ServerId"])
+            except AuthError as exc:
+                token = ""
+                if not username:
+                    return (
+                        False,
+                        self._sanitize_error(
+                            f"Authentication failed for mirror {name!r} ({exc}). "
+                            "Pass --token to provide a valid API token.",
+                            orig_token,
+                        ),
+                    )
+            except Exception as exc:
+                if not (not user_id and username):
+                    return (
+                        False,
+                        self._sanitize_error(
+                            f"Authentication check failed for mirror {name!r}: {exc}",
+                            orig_token,
+                        ),
+                    )
+                token = ""
+
+        if not verified:
+            if not username:
+                return (
+                    False,
+                    f"Mirror {name!r} has no access_token or username. "
+                    "Pass --token to provide an API token.",
+                )
+            try:
+                auth_data = authenticate(server_url, username, "")
+            except Exception as exc:
+                return (
+                    False,
+                    self._sanitize_error(
+                        f"Passwordless login failed for mirror {name!r} ({exc}). "
+                        "Pass --token to provide an API token.",
+                        orig_token,
+                    ),
+                )
+            new_token = str(auth_data.get("AccessToken") or "")
+            if not new_token:
+                return (
+                    False,
+                    f"Invalid passwordless auth response for mirror {name!r} "
+                    "(missing AccessToken). Pass --token to provide an API token.",
+                )
+            user_obj = auth_data.get("User") or {}
+            token = new_token
+            if user_obj.get("Id"):
+                user_id = str(user_obj["Id"])
+            srv_from_auth = auth_data.get("ServerId") or user_obj.get("ServerId")
+            if srv_from_auth and not server_id:
+                server_id = str(srv_from_auth)
+
+        mirror["access_token"] = token
+        mirror["user_id"] = user_id
+        mirror["server_id"] = server_id
+
+        if not mirror.get("server_id"):
+            try:
+                api = EmbyAPI(self._probe_api_config(mirror))
+                pub = api.get_public_info()
+                if pub.get("Id"):
+                    mirror["server_id"] = str(pub["Id"])
+            except Exception:
+                pass
+
+        if persist and mirror.get("name") and os.path.exists(self.registry_path):
+            mirrors = self.list_mirrors()
+            changed = False
+            for entry in mirrors:
+                if entry.get("name") == mirror.get("name"):
+                    for field in ("access_token", "user_id", "server_id"):
+                        if entry.get(field) != mirror.get(field, ""):
+                            entry[field] = mirror.get(field, "")
+                            changed = True
+                    break
+            if changed:
+                self.save_mirrors(mirrors)
+
+        return (True, None)
+
+    def discover_probe_item(
+        self,
+        apis: List[Tuple[Dict[str, Any], EmbyAPI]],
+        override_item_id: Optional[str] = None,
+    ) -> Optional[str]:
+        explicit = str(
+            override_item_id or self.settings.get("probe_item_id") or ""
+        ).strip()
+        if explicit:
+            if not apis:
+                return explicit
+            for _mirror, api in apis:
+                try:
+                    if api.get_item(explicit):
+                        return explicit
+                except Exception:
+                    continue
+            return None
+
+        candidates: List[Tuple[float, str]] = []
+        seen_ids: Set[str] = set()
+        query_path = (
+            "/Items?IncludeItemTypes=Episode&Recursive=true"
+            "&SortBy=Size&SortOrder=Ascending&Limit=5&Fields=MediaSources"
+        )
+        for _mirror, api in apis:
+            try:
+                data = api._request_json(query_path)
+            except Exception:
+                continue
+            items = data.get("Items", []) if isinstance(data, dict) else []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                item_id = str(item.get("Id") or "").strip()
+                if not item_id or item_id in seen_ids:
+                    continue
+                seen_ids.add(item_id)
+                size = EmbyAPI.item_size(item)
+                if size is None:
+                    size = parse_int(item.get("Size"))
+                size_key = float(size) if size is not None else float("inf")
+                candidates.append((size_key, item_id))
+
+        candidates.sort(key=lambda pair: (pair[0], pair[1]))
+        for _size_key, item_id in candidates:
+            for _mirror, api in apis:
+                try:
+                    if api.get_item(item_id):
+                        return item_id
+                except Exception:
+                    continue
+        return None
+
+    def probe_mirror(
+        self,
+        mirror: Dict[str, Any],
+        mode: str,
+        item_id: str,
+        persist_token: bool = True,
+    ) -> Dict[str, Any]:
+        mirror_name = str(mirror.get("name") or mirror.get("server_url") or "")
+        norm_mode = _normalize_mirror_mode(mode, default="hls")
+        probe_bytes = max(1, int(self.settings.get("probe_bytes", 4 * 1024 * 1024)))
+        probe_samples = max(1, int(self.settings.get("probe_samples", 3)))
+        probe_timeout = max(1, int(self.settings.get("probe_timeout_seconds", 60)))
+
+        ok_auth, auth_err = self.authenticate_mirror(mirror, persist=persist_token)
+        if not ok_auth:
+            return {
+                "mirror": mirror_name,
+                "mode": norm_mode,
+                "ok": False,
+                "median_bps": None,
+                "samples": [],
+                "error": auth_err or "Authentication failed",
+            }
+
+        token_secret = str(mirror.get("access_token") or "")
+        samples: List[Dict[str, Any]] = []
+
+        with tempfile.TemporaryDirectory(prefix="emby_probe_") as tmp_dir:
+            probe_cfg = self._probe_api_config(mirror, downloads_override=tmp_dir)
+            probe_cfg["download_settings"]["download_mode"] = norm_mode
+            try:
+                api = EmbyAPI(probe_cfg)
+                dataset = DatasetManager(tmp_dir)
+                engine = DownloadEngine(probe_cfg, api, dataset)
+                item = api.get_item(item_id)
+            except Exception as exc:
+                return {
+                    "mirror": mirror_name,
+                    "mode": norm_mode,
+                    "ok": False,
+                    "median_bps": None,
+                    "samples": [],
+                    "error": self._sanitize_error(str(exc), token_secret),
+                }
+
+            if not item:
+                return {
+                    "mirror": mirror_name,
+                    "mode": norm_mode,
+                    "ok": False,
+                    "median_bps": None,
+                    "samples": [],
+                    "error": f"Probe item {item_id!r} not found on mirror {mirror_name!r}",
+                }
+
+            source, _ = EmbyAPI.select_media_source(item, "1")
+            media_source_id = str((source or {}).get("Id") or "")
+            stall_seconds = max(
+                1, int(probe_cfg["download_settings"].get("speed_time_seconds", 60))
+            )
+
+            for sample_idx in range(probe_samples):
+                ts = self._local_now().isoformat(timespec="seconds")
+                if norm_mode == "direct":
+                    part_path = os.path.join(tmp_dir, f"probe_{sample_idx}.part")
+                    url = api.get_download_url(item_id, media_source_id)
+                    reporter = ProgressReporter(
+                        "none", tmp_dir, None, f"probe:{mirror_name}"
+                    )
+                    try:
+                        res = engine._run_curl(
+                            url,
+                            part_path,
+                            resume=False,
+                            stall_seconds=stall_seconds,
+                            reporter=reporter,
+                            probe_max_bytes=probe_bytes,
+                            probe_timeout=probe_timeout,
+                        )
+                        bytes_dl = int(res.get("size") or 0)
+                        elapsed_s = float(res.get("active_elapsed_s") or 0.0)
+                        http_code = int(res.get("http") or 0)
+                        probe_stopped = bool(res.get("probe_stopped"))
+                        rc = res.get("rc")
+                        content_type = str(res.get("content_type") or "")
+                        sample_ok = (
+                            bytes_dl > 0
+                            and elapsed_s > 0
+                            and (
+                                probe_stopped
+                                or (
+                                    rc == 0
+                                    and (http_code == 0 or 200 <= http_code < 400)
+                                    and DownloadEngine._content_type_ok(content_type)
+                                )
+                            )
+                        )
+                        if sample_ok:
+                            bps = bytes_dl / max(1e-6, elapsed_s)
+                            samples.append({
+                                "ts": ts,
+                                "mirror": mirror_name,
+                                "mode": norm_mode,
+                                "bytes": bytes_dl,
+                                "elapsed_s": round(elapsed_s, 6),
+                                "bps": round(bps, 2),
+                                "ok": True,
+                                "error": None,
+                            })
+                        else:
+                            err_detail = (
+                                f"HTTP {http_code}"
+                                if http_code >= 400
+                                else (res.get("stderr") or f"curl rc={rc}")
+                            )
+                            samples.append({
+                                "ts": ts,
+                                "mirror": mirror_name,
+                                "mode": norm_mode,
+                                "bytes": bytes_dl,
+                                "elapsed_s": round(elapsed_s, 6),
+                                "bps": None,
+                                "ok": False,
+                                "error": self._sanitize_error(err_detail, token_secret),
+                            })
+                    except Exception as exc:
+                        samples.append({
+                            "ts": ts,
+                            "mirror": mirror_name,
+                            "mode": norm_mode,
+                            "bytes": 0,
+                            "elapsed_s": 0.0,
+                            "bps": None,
+                            "ok": False,
+                            "error": self._sanitize_error(str(exc), token_secret),
+                        })
+                    finally:
+                        try:
+                            if os.path.exists(part_path):
+                                os.unlink(part_path)
+                        except OSError:
+                            pass
+                else:
+                    curl = shutil.which("curl")
+                    if not curl:
+                        return {
+                            "mirror": mirror_name,
+                            "mode": norm_mode,
+                            "ok": False,
+                            "median_bps": None,
+                            "samples": samples,
+                            "error": "curl is required but was not found in PATH",
+                        }
+                    total_bytes = 0
+                    active_elapsed = 0.0
+                    seg_files: List[str] = []
+                    try:
+                        header_file = engine._header_file()
+                        session = engine._hls_session(item_id, media_source_id)
+                        for seg_idx, (_dur, seg_url) in enumerate(session["segments"]):
+                            seg_file = os.path.join(
+                                tmp_dir, f"probe_{sample_idx}_{seg_idx:05d}.ts"
+                            )
+                            seg_files.append(seg_file)
+                            t0 = time.monotonic()
+                            engine._download_segment(
+                                curl,
+                                header_file,
+                                seg_url,
+                                seg_file,
+                                retries=1,
+                                max_time=probe_timeout,
+                            )
+                            active_elapsed += max(0.0, time.monotonic() - t0)
+                            if os.path.exists(seg_file):
+                                total_bytes += os.path.getsize(seg_file)
+                            if total_bytes >= probe_bytes:
+                                break
+                        if total_bytes > 0:
+                            eff_elapsed = max(1e-6, active_elapsed)
+                            bps = total_bytes / eff_elapsed
+                            samples.append({
+                                "ts": ts,
+                                "mirror": mirror_name,
+                                "mode": norm_mode,
+                                "bytes": total_bytes,
+                                "elapsed_s": round(eff_elapsed, 6),
+                                "bps": round(bps, 2),
+                                "ok": True,
+                                "error": None,
+                            })
+                        else:
+                            samples.append({
+                                "ts": ts,
+                                "mirror": mirror_name,
+                                "mode": norm_mode,
+                                "bytes": 0,
+                                "elapsed_s": round(active_elapsed, 6),
+                                "bps": None,
+                                "ok": False,
+                                "error": "No HLS bytes downloaded",
+                            })
+                    except Exception as exc:
+                        samples.append({
+                            "ts": ts,
+                            "mirror": mirror_name,
+                            "mode": norm_mode,
+                            "bytes": total_bytes,
+                            "elapsed_s": round(active_elapsed, 6),
+                            "bps": None,
+                            "ok": False,
+                            "error": self._sanitize_error(str(exc), token_secret),
+                        })
+                    finally:
+                        for seg_file in seg_files:
+                            try:
+                                if os.path.exists(seg_file):
+                                    os.unlink(seg_file)
+                            except OSError:
+                                pass
+
+        good_bps = [
+            float(s["bps"])
+            for s in samples
+            if s.get("ok") and s.get("bps") is not None
+        ]
+        if good_bps:
+            median_bps: Optional[float] = float(statistics.median(good_bps))
+            overall_ok = True
+            overall_error: Optional[str] = None
+        else:
+            median_bps = None
+            overall_ok = False
+            overall_error = next(
+                (s["error"] for s in samples if s.get("error")),
+                "All probe samples failed",
+            )
+        return {
+            "mirror": mirror_name,
+            "mode": norm_mode,
+            "ok": overall_ok,
+            "median_bps": median_bps,
+            "samples": samples,
+            "error": overall_error,
+        }
+
+    def probe_mirrors_for_test(
+        self,
+        names: Optional[List[str]] = None,
+        include_disabled: bool = False,
+        item_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        all_mirrors = self.list_mirrors()
+        by_name = {m["name"]: m for m in all_mirrors}
+        if names:
+            targets: List[Dict[str, Any]] = []
+            seen: Set[str] = set()
+            for req in names:
+                if req not in by_name:
+                    raise UsageError(f"Unknown mirror: {req!r}")
+                if req not in seen:
+                    seen.add(req)
+                    targets.append(by_name[req])
+        else:
+            targets = [
+                m for m in all_mirrors if include_disabled or m.get("enabled", True)
+            ]
+
+        if not targets:
+            return {"item_id": None, "results": [], "warning": "No mirrors to test"}
+
+        base_mode = self.config.get("download_settings", {}).get("download_mode", "hls")
+        authed_apis: List[Tuple[Dict[str, Any], EmbyAPI]] = []
+        auth_errors: Dict[str, str] = {}
+        for m in targets:
+            ok_auth, err = self.authenticate_mirror(m, persist=True)
+            if not ok_auth:
+                auth_errors[m["name"]] = err or "Authentication failed"
+                continue
+            try:
+                authed_apis.append((m, EmbyAPI(self._probe_api_config(m))))
+            except Exception as exc:
+                auth_errors[m["name"]] = self._sanitize_error(
+                    str(exc), str(m.get("access_token") or "")
+                )
+
+        if not authed_apis:
+            failed_results: List[Dict[str, Any]] = []
+            for m in targets:
+                m_name = m["name"]
+                err_msg = auth_errors.get(m_name, "Authentication failed")
+                failed_results.append({
+                    "mirror": m_name,
+                    "server_url": m["server_url"],
+                    "configured_mode": _normalize_mirror_mode(
+                        m.get("download_mode") or base_mode, default="hls"
+                    ),
+                    "enabled": bool(m.get("enabled", True)),
+                    "priority": int(m.get("priority", 100)),
+                    "hls": {
+                        "mirror": m_name,
+                        "mode": "hls",
+                        "ok": False,
+                        "median_bps": None,
+                        "samples": [],
+                        "error": err_msg,
+                    },
+                    "direct": {
+                        "mirror": m_name,
+                        "mode": "direct",
+                        "ok": False,
+                        "median_bps": None,
+                        "samples": [],
+                        "error": err_msg,
+                    },
+                    "best_bps": None,
+                })
+            return {
+                "item_id": None,
+                "results": failed_results,
+                "warning": "No mirrors could be authenticated",
+            }
+
+        resolved_item_id = self.discover_probe_item(
+            authed_apis, override_item_id=item_id
+        )
+        if not resolved_item_id:
+            return {
+                "item_id": None,
+                "results": [],
+                "warning": "Could not resolve any probe item",
+            }
+
+        state = self.load_state()
+        results: List[Dict[str, Any]] = []
+        for m in targets:
+            m_name = m["name"]
+            if m_name in auth_errors:
+                err_msg = auth_errors[m_name]
+                hls_res = {
+                    "mirror": m_name,
+                    "mode": "hls",
+                    "ok": False,
+                    "median_bps": None,
+                    "samples": [],
+                    "error": err_msg,
+                }
+                direct_res = {
+                    "mirror": m_name,
+                    "mode": "direct",
+                    "ok": False,
+                    "median_bps": None,
+                    "samples": [],
+                    "error": err_msg,
+                }
+            else:
+                hls_res = self.probe_mirror(
+                    m, "hls", resolved_item_id, persist_token=True
+                )
+                direct_res = self.probe_mirror(
+                    m, "direct", resolved_item_id, persist_token=True
+                )
+                state.setdefault("measurements", []).extend(hls_res.get("samples", []))
+                state.setdefault("measurements", []).extend(
+                    direct_res.get("samples", [])
+                )
+                if hls_res["ok"] or direct_res["ok"]:
+                    state.get("quarantine", {}).pop(m_name, None)
+
+            candidates_bps = [
+                float(v)
+                for v in (hls_res.get("median_bps"), direct_res.get("median_bps"))
+                if v is not None
+            ]
+            best_bps = max(candidates_bps) if candidates_bps else None
+            results.append({
+                "mirror": m_name,
+                "server_url": m["server_url"],
+                "configured_mode": _normalize_mirror_mode(
+                    m.get("download_mode") or base_mode, default="hls"
+                ),
+                "enabled": bool(m.get("enabled", True)),
+                "priority": int(m.get("priority", 100)),
+                "hls": hls_res,
+                "direct": direct_res,
+                "best_bps": best_bps,
+            })
+
+        state = self.prune_history(state)
+        self.save_state(state)
+
+        results.sort(
+            key=lambda r: (
+                -(r["best_bps"] if r["best_bps"] is not None else -1.0),
+                r["priority"],
+                r["mirror"],
+            )
+        )
+        return {
+            "item_id": resolved_item_id,
+            "results": results,
+            "warning": None,
+        }
+
+    def select_mirror_for_run(
+        self,
+        mirror_arg: Optional[str] = None,
+        no_mirror_switch: bool = False,
+        exclude_mirrors: Optional[Set[str]] = None,
+    ) -> Dict[str, Any]:
+        slot = self.current_slot()
+        excluded = set(exclude_mirrors or ())
+        base_mode = self.config.get("download_settings", {}).get("download_mode", "hls")
+        override_mode, override_mirror = self.resolve_selection_override(
+            mirror_arg=mirror_arg, no_mirror_switch=no_mirror_switch
+        )
+
+        if override_mode == "cli_mirror" and override_mirror is not None:
+            return {
+                "mode": "cli_mirror",
+                "mirror_name": override_mirror["name"],
+                "mirror": copy.deepcopy(override_mirror),
+                "config": overlay_mirror_config(self.config, override_mirror),
+                "measured_bps": None,
+                "slot": slot,
+                "warning": None,
+            }
+        if override_mode in ("cli_no_switch", "disabled"):
+            return {
+                "mode": override_mode,
+                "mirror_name": None,
+                "mirror": None,
+                "config": copy.deepcopy(self.config),
+                "measured_bps": None,
+                "slot": slot,
+                "warning": None,
+            }
+        if override_mode == "pinned" and override_mirror is not None:
+            return {
+                "mode": "pinned",
+                "mirror_name": override_mirror["name"],
+                "mirror": copy.deepcopy(override_mirror),
+                "config": overlay_mirror_config(self.config, override_mirror),
+                "measured_bps": None,
+                "slot": slot,
+                "warning": None,
+            }
+
+        state = self.load_state()
+        all_mirrors = self.list_mirrors()
+        pre_quarantined = {
+            m["name"] for m in all_mirrors if self.is_quarantined(m["name"], state)
+        }
+        eligible = [
+            m
+            for m in all_mirrors
+            if m.get("enabled", True)
+            and m["name"] not in excluded
+            and m["name"] not in pre_quarantined
+        ]
+
+        active_name = state.get("active_mirror")
+        if state.get("last_slot") == slot and active_name:
+            active_mirror = next(
+                (m for m in eligible if m["name"] == active_name), None
+            )
+            if active_mirror is not None:
+                eff_mode = _normalize_mirror_mode(
+                    active_mirror.get("download_mode") or base_mode, default="hls"
+                )
+                slot_dt = _parse_mirror_iso_dt(slot)
+                slot_bps: List[float] = []
+                any_bps: List[float] = []
+                for meas in state.get("measurements", []):
+                    if (
+                        isinstance(meas, dict)
+                        and meas.get("ok") is True
+                        and meas.get("mirror") == active_name
+                        and _normalize_mirror_mode(meas.get("mode"), default=eff_mode)
+                        == eff_mode
+                        and meas.get("bps") is not None
+                    ):
+                        val = float(meas["bps"])
+                        any_bps.append(val)
+                        ts_dt = _parse_mirror_iso_dt(meas.get("ts"))
+                        if slot_dt is not None and ts_dt is not None and ts_dt >= slot_dt:
+                            slot_bps.append(val)
+                measured_bps: Optional[float] = None
+                if slot_bps:
+                    measured_bps = float(statistics.median(slot_bps))
+                elif any_bps:
+                    measured_bps = any_bps[-1]
+                return {
+                    "mode": "auto",
+                    "mirror_name": active_name,
+                    "mirror": copy.deepcopy(active_mirror),
+                    "config": overlay_mirror_config(self.config, active_mirror),
+                    "measured_bps": measured_bps,
+                    "slot": slot,
+                    "warning": None,
+                }
+
+        probe_errors: List[str] = []
+        authed_mirrors: List[Tuple[Dict[str, Any], EmbyAPI]] = []
+        now_dt = self._local_now()
+        quarantine_minutes = max(0, int(self.settings.get("quarantine_minutes", 30)))
+
+        for m in eligible:
+            ok_auth, auth_err = self.authenticate_mirror(m, persist=True)
+            if not ok_auth:
+                err_msg = auth_err or "Authentication failed"
+                probe_errors.append(f"{m['name']}: {err_msg}")
+                state.setdefault("quarantine", {})[m["name"]] = {
+                    "until": (
+                        now_dt + datetime.timedelta(minutes=quarantine_minutes)
+                    ).isoformat(timespec="seconds"),
+                    "reason": err_msg,
+                    "quarantined_at": now_dt.isoformat(timespec="seconds"),
+                }
+                continue
+            try:
+                authed_mirrors.append((m, EmbyAPI(self._probe_api_config(m))))
+            except Exception as exc:
+                err_msg = self._sanitize_error(
+                    str(exc), str(m.get("access_token") or "")
+                )
+                probe_errors.append(f"{m['name']}: {err_msg}")
+
+        medians_by_mirror: Dict[str, float] = {}
+        probe_item_id: Optional[str] = None
+        if authed_mirrors:
+            probe_item_id = self.discover_probe_item(authed_mirrors)
+            if not probe_item_id:
+                probe_errors.append("No probe item could be resolved")
+            else:
+                for m, _api in authed_mirrors:
+                    eff_mode = _normalize_mirror_mode(
+                        m.get("download_mode") or base_mode, default="hls"
+                    )
+                    res = self.probe_mirror(
+                        m, eff_mode, probe_item_id, persist_token=True
+                    )
+                    state.setdefault("measurements", []).extend(
+                        res.get("samples", [])
+                    )
+                    if res["ok"] and res["median_bps"] is not None:
+                        medians_by_mirror[m["name"]] = float(res["median_bps"])
+                        state.get("quarantine", {}).pop(m["name"], None)
+                    else:
+                        err_msg = res.get("error") or "probe failed"
+                        probe_errors.append(f"{m['name']}: {err_msg}")
+                        state.setdefault("quarantine", {})[m["name"]] = {
+                            "until": (
+                                now_dt
+                                + datetime.timedelta(minutes=quarantine_minutes)
+                            ).isoformat(timespec="seconds"),
+                            "reason": err_msg,
+                            "quarantined_at": now_dt.isoformat(timespec="seconds"),
+                        }
+
+        if medians_by_mirror:
+            winner_name, switched, reason = self.choose_winner_for_slot(
+                medians_by_mirror, state
+            )
+            prev_active = state.get("active_mirror")
+            state["last_slot"] = slot
+            state["active_mirror"] = winner_name
+            if switched and prev_active != winner_name:
+                state.setdefault("switches", []).append({
+                    "ts": now_dt.isoformat(timespec="seconds"),
+                    "slot": slot,
+                    "from": prev_active,
+                    "to": winner_name,
+                    "reason": reason,
+                    "from_bps": (
+                        medians_by_mirror.get(prev_active) if prev_active else None
+                    ),
+                    "to_bps": medians_by_mirror.get(winner_name),
+                })
+            state = self.prune_history(state)
+            self.save_state(state)
+            chosen = next(m for m in all_mirrors if m["name"] == winner_name)
+            warning_msg = None
+            if probe_errors:
+                warning_msg = "Mirror probe warning: " + "; ".join(probe_errors)
+                warn(warning_msg)
+            return {
+                "mode": "auto",
+                "mirror_name": winner_name,
+                "mirror": copy.deepcopy(chosen),
+                "config": overlay_mirror_config(self.config, chosen),
+                "measured_bps": medians_by_mirror[winner_name],
+                "slot": slot,
+                "warning": warning_msg,
+            }
+
+        # Total probe failure fallback: hourly profile -> last known-good -> management server
+        state = self.prune_history(state)
+        self.save_state(state)
+
+        detail = "; ".join(probe_errors) if probe_errors else "no eligible mirrors"
+        fallback_pool = [
+            m
+            for m in all_mirrors
+            if m.get("enabled", True)
+            and m["name"] not in excluded
+            and m["name"] not in pre_quarantined
+        ]
+
+        hour = now_dt.hour
+        profile = self.hourly_profile(state)
+        profile_candidates: List[Tuple[float, int, str, Dict[str, Any]]] = []
+        for m in fallback_pool:
+            eff_mode = _normalize_mirror_mode(
+                m.get("download_mode") or base_mode, default="hls"
+            )
+            bps_val = (profile.get(m["name"], {}).get(eff_mode) or {}).get(hour)
+            if bps_val is not None:
+                profile_candidates.append(
+                    (-float(bps_val), int(m.get("priority", 100)), m["name"], m)
+                )
+        if profile_candidates:
+            profile_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+            chosen = profile_candidates[0][3]
+            warning_msg = (
+                f"Mirror probe failed ({detail}); "
+                f"falling back to hourly profile mirror {chosen['name']!r}"
+            )
+            warn(warning_msg)
+            return {
+                "mode": "auto",
+                "mirror_name": chosen["name"],
+                "mirror": copy.deepcopy(chosen),
+                "config": overlay_mirror_config(self.config, chosen),
+                "measured_bps": None,
+                "slot": slot,
+                "warning": warning_msg,
+            }
+
+        lkg_name = state.get("active_mirror")
+        if lkg_name:
+            lkg_mirror = next(
+                (m for m in fallback_pool if m["name"] == lkg_name), None
+            )
+            if lkg_mirror is not None:
+                warning_msg = (
+                    f"Mirror probe failed ({detail}); "
+                    f"falling back to last known-good mirror {lkg_name!r}"
+                )
+                warn(warning_msg)
+                return {
+                    "mode": "auto",
+                    "mirror_name": lkg_name,
+                    "mirror": copy.deepcopy(lkg_mirror),
+                    "config": overlay_mirror_config(self.config, lkg_mirror),
+                    "measured_bps": None,
+                    "slot": slot,
+                    "warning": warning_msg,
+                }
+
+        warning_msg = (
+            f"Mirror probe failed ({detail}); "
+            "falling back to management server"
+        )
+        warn(warning_msg)
+        return {
+            "mode": "auto",
+            "mirror_name": None,
+            "mirror": None,
+            "config": copy.deepcopy(self.config),
+            "measured_bps": None,
+            "slot": slot,
+            "warning": warning_msg,
+        }
+
 
 # =============================================================================
 # DOWNLOAD ENGINE
@@ -2953,7 +3816,9 @@ class DownloadEngine:
             raise ConfigError(f"Could not create private curl header file: {exc}")
 
     def _run_curl(self, url: str, part_path: str, resume: bool,
-                  stall_seconds: int, reporter: ProgressReporter) -> Dict[str, Any]:
+                  stall_seconds: int, reporter: ProgressReporter,
+                  probe_max_bytes: Optional[int] = None,
+                  probe_timeout: Optional[int] = None) -> Dict[str, Any]:
         curl = shutil.which("curl")
         if not curl:
             raise ConfigError("curl is required but was not found in PATH")
@@ -2966,10 +3831,13 @@ class DownloadEngine:
             "-o", part_path,
             "--write-out", "\n%{http_code}\t%{size_download}\t%{content_type}",
         ]
+        if probe_timeout is not None:
+            command[2:2] = ["--max-time", str(max(1, int(probe_timeout)))]
         if resume:
             command[2:2] = ["-C", "-"]
         command.append(url)
 
+        transfer_start = time.monotonic()
         try:
             process = subprocess.Popen(
                 command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -2988,8 +3856,11 @@ class DownloadEngine:
         idle_timeout = max(600, int(self.settings.get(
             "idle_timeout_seconds", max(3600, int(stall_seconds) * 2))))
         forced_complete = False
+        probe_stopped = False
+        probe_stop_time: Optional[float] = None
         last_size = -1
-        last_change = time.monotonic()
+        last_change = transfer_start
+        poll_interval = 0.05 if probe_max_bytes is not None else 0.25
         try:
             while process.poll() is None:
                 size = os.path.getsize(part_path) if os.path.exists(part_path) else 0
@@ -2998,7 +3869,18 @@ class DownloadEngine:
                 if size != last_size:
                     last_size = size
                     last_change = now
-                if (reporter.total and size >= reporter.total
+                if (probe_max_bytes is not None and probe_max_bytes > 0
+                        and size >= probe_max_bytes):
+                    probe_stopped = True
+                    probe_stop_time = now
+                    process.terminate()
+                    break
+                if (probe_timeout is not None
+                        and now - transfer_start >= max(1, int(probe_timeout))):
+                    process.terminate()
+                    break
+                if (probe_max_bytes is None and reporter.total
+                        and size >= reporter.total
                         and now - last_change >= completion_grace):
                     # The server can keep the connection open after the final
                     # byte; once the expected size is stable, stop waiting.
@@ -3009,7 +3891,7 @@ class DownloadEngine:
                     # curl's own --speed-* watchdog can miss half-open sockets.
                     process.terminate()
                     break
-                time.sleep(0.25)
+                time.sleep(poll_interval)
             try:
                 stdout, stderr = process.communicate(timeout=30)
             except subprocess.TimeoutExpired:
@@ -3031,6 +3913,14 @@ class DownloadEngine:
                 except subprocess.TimeoutExpired:
                     pass
             _clear_curl_pid(self.downloads_path, process.pid)
+
+        if forced_complete:
+            active_end = last_change
+        elif probe_stopped and probe_stop_time is not None:
+            active_end = probe_stop_time
+        else:
+            active_end = time.monotonic()
+        active_elapsed_s = max(1e-6, active_end - transfer_start)
 
         size = os.path.getsize(part_path) if os.path.exists(part_path) else 0
         reporter.update(size)
@@ -3055,6 +3945,8 @@ class DownloadEngine:
             "content_type": content_type,
             "stderr": (stderr or "").strip(),
             "forced_complete": forced_complete and size == reporter.total,
+            "probe_stopped": probe_stopped,
+            "active_elapsed_s": active_elapsed_s,
         }
 
     # -- HLS fallback ------------------------------------------------------
@@ -3212,7 +4104,10 @@ class DownloadEngine:
         }
 
     def _download_segment(self, curl: str, header_file: str, url: str,
-                          path: str, retries: int) -> None:
+                          path: str, retries: int,
+                          max_time: int = 120) -> None:
+        effective_max_time = max(1, int(max_time))
+        speed_time = min(60, effective_max_time)
         tmp = path + ".tmp"
         last_error = ""
         for attempt in range(1, retries + 1):
@@ -3224,12 +4119,12 @@ class DownloadEngine:
             try:
                 result = subprocess.run(
                     [curl, "-f", "-L", "-sS",
-                     "--max-time", "120",
-                     "--speed-limit", "500", "--speed-time", "60",
+                     "--max-time", str(effective_max_time),
+                     "--speed-limit", "500", "--speed-time", str(speed_time),
                      "-K", header_file, "-o", tmp,
                      "-w", "%{http_code}", url],
                     capture_output=True, text=True, encoding="utf-8",
-                    errors="replace", timeout=180,
+                    errors="replace", timeout=effective_max_time + 60,
                 )
             except subprocess.TimeoutExpired:
                 result = None

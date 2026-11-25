@@ -114,7 +114,21 @@ def make_state() -> dict:
         "stall_once": set(),
         "stalled": set(),
         "range_hang": set(),
+        "hang_after_payload": set(),
+        "reject_tokens": set(),
+        "allow_passwordless": False,
+        "invalid_auth_payload": False,
+        "omit_auth_server_id": False,
+        "server_id": "srv",
+        "access_token": "newtoken",
+        "chunk_delay_s": 0.0,
+        "chunk_size": 4096,
+        "hls_delay_s": 0.0,
+        "hls_fail": False,
+        "hls_segments": 4,
+        "hls_segment_size": 16384,
         "stream_requests": [],
+        "hls_requests": [],
         "range_headers": [],
         "webhooks": [],
     }
@@ -169,9 +183,13 @@ class FakeHandler(BaseHTTPRequestHandler):
 
         if path == "/System/Info/Public":
             self._json({"ServerName": "FakeKing", "Version": "4.9.3.0",
-                        "Id": "srv"})
+                        "Id": state.get("server_id", "srv")})
             return
         if re.match(r"^/Users/[^/]+$", path):
+            token = self.headers.get("X-Emby-Token", "")
+            if token and token in state.get("reject_tokens", set()):
+                self._text(401, "unauthorized")
+                return
             user_id = path.rsplit("/", 1)[-1]
             user = state["users"].get(user_id)
             if user:
@@ -183,6 +201,27 @@ class FakeHandler(BaseHTTPRequestHandler):
             if "Ids" in query:
                 item = self._item(query["Ids"][0])
                 self._json({"Items": [item] if item else []})
+                return
+            if (query.get("IncludeItemTypes") or [""])[0] == "Episode":
+                all_eps = []
+                for ep_list in state["episodes"].values():
+                    for ep in ep_list:
+                        clone = json.loads(json.dumps(ep))
+                        if clone["Id"] in state["unknown"]:
+                            for src in clone.get("MediaSources", []):
+                                src.pop("Size", None)
+                        all_eps.append(clone)
+
+                def _ep_size(ep):
+                    srcs = ep.get("MediaSources") or []
+                    if srcs and srcs[0].get("Size") is not None:
+                        return int(srcs[0]["Size"])
+                    return int(ep.get("Size") or 10**12)
+
+                reverse = (query.get("SortOrder") or ["Ascending"])[0].lower() == "descending"
+                all_eps.sort(key=_ep_size, reverse=reverse)
+                limit = int((query.get("Limit") or [len(all_eps)])[0])
+                self._json({"Items": all_eps[:limit]})
                 return
             term = (query.get("SearchTerm") or [""])[0].casefold()
             results = [series for series in state["series"]
@@ -209,6 +248,58 @@ class FakeHandler(BaseHTTPRequestHandler):
         if match:
             media_source_id = (query.get("MediaSourceId") or [""])[0]
             self._stream(match.group(1), media_source_id)
+            return
+        match = re.match(r"^/[Vv]ideos/([^/]+)/master\.m3u8$", path)
+        if match:
+            body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nmain.m3u8\n"
+            raw = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        match = re.match(r"^/[Vv]ideos/([^/]+)/main\.m3u8$", path)
+        if match:
+            seg_count = int(state.get("hls_segments", 4))
+            lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:4"]
+            for idx in range(seg_count):
+                lines.append("#EXTINF:4.0,")
+                lines.append(f"seg{idx}.ts")
+            lines.append("#EXT-X-ENDLIST")
+            raw = ("\n".join(lines) + "\n").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        match = re.match(r"^/[Vv]ideos/([^/]+)/(seg(\d+)\.ts)$", path)
+        if match:
+            item_id = match.group(1)
+            seg_name = match.group(2)
+            seg_idx = int(match.group(3))
+            state.setdefault("hls_requests", []).append((item_id, seg_name))
+            hls_fail = state.get("hls_fail", False)
+            if hls_fail is True or (
+                isinstance(hls_fail, (set, list, tuple)) and item_id in hls_fail
+            ) or item_id in state["http500"]:
+                self._text(500, "hls failed")
+                return
+            hls_delay_s = float(state.get("hls_delay_s") or 0.0)
+            if hls_delay_s > 0:
+                time.sleep(hls_delay_s)
+            seg_size = max(1, int(state.get("hls_segment_size", 16384)))
+            seg_payload = b"\x47" + pattern_bytes(seg_size - 1, seed=seg_idx)
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp2t")
+            self.send_header("Content-Length", str(len(seg_payload)))
+            self.end_headers()
+            try:
+                self.wfile.write(seg_payload)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
         self._text(404, "not found")
 
@@ -241,14 +332,39 @@ class FakeHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else b""
         if parsed.path == "/Users/AuthenticateByName":
             data = json.loads(body.decode("utf-8") or "{}")
-            if data.get("Pw") != "hunter2":
+            pw = data.get("Pw")
+            if not (pw == "hunter2" or (state.get("allow_passwordless") and pw == "")):
                 self._text(401, "bad password")
                 return
+            if state.get("invalid_auth_payload"):
+                self._json({})
+                return
+            user_obj = {"Id": "user1", "Name": data.get("Username", "tester")}
+            payload = {
+                "AccessToken": state.get("access_token", "newtoken"),
+                "User": user_obj,
+            }
+            if not state.get("omit_auth_server_id"):
+                srv_id = state.get("server_id", "srv")
+                payload["ServerId"] = srv_id
+                user_obj["ServerId"] = srv_id
+            self._json(payload)
+            return
+        match = re.match(r"^/Items/([^/]+)/PlaybackInfo$", parsed.path)
+        if match:
+            item_id = match.group(1)
+            item = self._item(item_id)
+            if not item:
+                self._text(404, "no such item")
+                return
             self._json({
-                "AccessToken": "newtoken",
-                "ServerId": "srv",
-                "User": {"Id": "user1", "Name": data.get("Username", "tester"),
-                         "ServerId": "srv"},
+                "PlaySessionId": f"ps_{item_id}",
+                "MediaSources": [
+                    {
+                        "Id": f"ms_{item_id}",
+                        "TranscodingUrl": f"/videos/{item_id}/master.m3u8",
+                    }
+                ],
             })
             return
         if parsed.path == "/webhook":
@@ -331,8 +447,21 @@ class FakeHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "video/x-matroska")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(payload)
-        self.wfile.flush()
+        chunk_delay = float(state.get("chunk_delay_s") or 0.0)
+        chunk_size = max(1, int(state.get("chunk_size") or 4096))
+        try:
+            if chunk_delay > 0:
+                for offset in range(0, len(payload), chunk_size):
+                    self.wfile.write(payload[offset:offset + chunk_size])
+                    self.wfile.flush()
+                    time.sleep(chunk_delay)
+            else:
+                self.wfile.write(payload)
+                self.wfile.flush()
+            if item_id in state.get("hang_after_payload", set()):
+                time.sleep(20)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
 
 class QuietServer(ThreadingHTTPServer):
@@ -1789,6 +1918,398 @@ class MirrorManagerUnitTests(unittest.TestCase):
         self.assertEqual(loaded["download_mode"], "")
         overlaid = emby_dl.overlay_mirror_config(cfg, loaded)
         self.assertEqual(overlaid["download_settings"]["download_mode"], "direct")
+
+
+class MirrorProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = Path(tempfile.mkdtemp(prefix="emby_dl_mirror_probe_"))
+        self.config_dir = self.tempdir / "cfg"
+        self.downloads_dir = self.tempdir / "dl"
+        self.config_dir.mkdir()
+        self.downloads_dir.mkdir()
+        self.servers = []
+
+    def tearDown(self):
+        for srv in self.servers:
+            srv.stop()
+        shutil.rmtree(self.tempdir, ignore_errors=True)
+
+    def _new_server(self) -> FakeServer:
+        srv = FakeServer()
+        self.servers.append(srv)
+        return srv
+
+    @staticmethod
+    def _emby():
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import emby_dl
+        return emby_dl
+
+    def _base_config(self, mgmt_url: str, **ms_overrides) -> dict:
+        emby_dl = self._emby()
+        cfg = json.loads(json.dumps(emby_dl.DEFAULT_CONFIG))
+        cfg["_config_dir"] = str(self.config_dir)
+        cfg["downloads_path"] = str(self.downloads_dir)
+        cfg["server_url"] = mgmt_url
+        cfg["server_id"] = "srv"
+        cfg["user_id"] = "user1"
+        cfg["access_token"] = "mgmt-token"
+        cfg["username"] = "tester"
+        cfg["download_settings"]["download_mode"] = "direct"
+        cfg["download_settings"]["api_retries"] = 0
+        cfg["download_settings"]["api_timeout_seconds"] = 5
+        cfg["download_settings"]["speed_time_seconds"] = 2
+        cfg["mirror_selection"]["enabled"] = True
+        cfg["mirror_selection"]["probe_bytes"] = 32_768
+        cfg["mirror_selection"]["probe_samples"] = 3
+        cfg["mirror_selection"]["probe_timeout_seconds"] = 10
+        cfg["mirror_selection"].update(ms_overrides)
+        return cfg
+
+    def test_authenticate_mirror_caches_token_and_server_id(self):
+        emby_dl = self._emby()
+        srv = self._new_server()
+        srv.state["allow_passwordless"] = True
+        srv.state["omit_auth_server_id"] = True
+        srv.state["server_id"] = "srv_pub_1"
+        srv.state["access_token"] = "secret-mirror-token-xyz"
+
+        cfg = self._base_config(srv.url)
+        mgr = emby_dl.MirrorManager(cfg)
+        mirror = {
+            "name": "m_auth",
+            "server_url": srv.url,
+            "username": "tester",
+            "access_token": "",
+            "user_id": "",
+            "server_id": "",
+            "enabled": True,
+            "priority": 1,
+            "download_mode": "direct",
+        }
+        mgr.save_mirrors([mirror])
+
+        ok, err = mgr.authenticate_mirror(mirror, persist=True)
+        self.assertTrue(ok, err)
+        self.assertIsNone(err)
+        saved = mgr.get_mirror("m_auth")
+        self.assertEqual(saved["access_token"], "secret-mirror-token-xyz")
+        self.assertEqual(saved["user_id"], "user1")
+        self.assertEqual(saved["server_id"], "srv_pub_1")
+        self.assertEqual(os.stat(mgr.registry_path).st_mode & 0o777, 0o600)
+
+        # Invalid passwordless response (401) with stale rejected token
+        srv.state["allow_passwordless"] = False
+        srv.state["reject_tokens"].add("stale-secret-999")
+        bad_mirror = {
+            "name": "m_bad",
+            "server_url": srv.url,
+            "username": "tester",
+            "access_token": "stale-secret-999",
+            "user_id": "user1",
+            "server_id": "",
+            "enabled": True,
+            "priority": 2,
+            "download_mode": "direct",
+        }
+        ok2, err2 = mgr.authenticate_mirror(bad_mirror, persist=False)
+        self.assertFalse(ok2)
+        self.assertIsNotNone(err2)
+        self.assertIn("--token", err2)
+        self.assertNotIn("stale-secret-999", err2)
+
+        # Invalid passwordless response (200 missing AccessToken)
+        srv.state["allow_passwordless"] = True
+        srv.state["invalid_auth_payload"] = True
+        bad_mirror2 = {
+            "name": "m_bad2",
+            "server_url": srv.url,
+            "username": "tester",
+            "access_token": "",
+            "user_id": "",
+            "server_id": "",
+            "enabled": True,
+            "priority": 3,
+            "download_mode": "direct",
+        }
+        ok3, err3 = mgr.authenticate_mirror(bad_mirror2, persist=False)
+        self.assertFalse(ok3)
+        self.assertIsNotNone(err3)
+        self.assertIn("--token", err3)
+
+    def test_probe_selects_fastest_mirror_in_configured_mode(self):
+        emby_dl = self._emby()
+        srv_mgmt = self._new_server()
+        srv_fast = self._new_server()
+        srv_slow = self._new_server()
+
+        srv_fast.state["chunk_size"] = 4096
+        srv_fast.state["chunk_delay_s"] = 0.002
+        srv_fast.state["hls_delay_s"] = 0.002
+        srv_slow.state["chunk_size"] = 4096
+        srv_slow.state["chunk_delay_s"] = 0.05
+        srv_slow.state["hls_delay_s"] = 0.05
+
+        cfg = self._base_config(srv_mgmt.url)
+        mgr = emby_dl.MirrorManager(cfg)
+        mgr.save_mirrors([
+            {
+                "name": "m_slow",
+                "server_url": srv_slow.url,
+                "username": "tester",
+                "access_token": "tok-slow",
+                "user_id": "user1",
+                "server_id": "srv",
+                "enabled": True,
+                "priority": 1,
+                "download_mode": "direct",
+            },
+            {
+                "name": "m_fast",
+                "server_url": srv_fast.url,
+                "username": "tester",
+                "access_token": "tok-fast",
+                "user_id": "user1",
+                "server_id": "srv",
+                "enabled": True,
+                "priority": 2,
+                "download_mode": "direct",
+            },
+        ])
+
+        sel1 = mgr.select_mirror_for_run()
+        self.assertEqual(sel1["mode"], "auto")
+        self.assertEqual(sel1["mirror_name"], "m_fast")
+        self.assertEqual(sel1["config"]["server_url"], srv_fast.url)
+        self.assertGreater(sel1["measured_bps"], 0)
+        self.assertIsNone(sel1["warning"])
+
+        state = mgr.load_state()
+        self.assertEqual(state["last_slot"], mgr.current_slot())
+        self.assertEqual(state["active_mirror"], "m_fast")
+
+        fast_reqs = len(srv_fast.state["stream_requests"])
+        slow_reqs = len(srv_slow.state["stream_requests"])
+        self.assertEqual(fast_reqs, 3)
+        self.assertEqual(slow_reqs, 3)
+
+        # Second call in the same slot reuses active_mirror without re-probing
+        sel2 = mgr.select_mirror_for_run()
+        self.assertEqual(sel2["mirror_name"], "m_fast")
+        self.assertEqual(len(srv_fast.state["stream_requests"]), fast_reqs)
+        self.assertEqual(len(srv_slow.state["stream_requests"]), slow_reqs)
+
+        # probe_mirrors_for_test benchmarks both HLS and Direct without changing active_mirror or mode
+        mgr.quarantine_mirror("m_slow", reason="old")
+        test_res = mgr.probe_mirrors_for_test()
+        self.assertEqual(test_res["item_id"], "e22")
+        self.assertEqual(test_res["results"][0]["mirror"], "m_fast")
+        self.assertTrue(test_res["results"][0]["hls"]["ok"])
+        self.assertTrue(test_res["results"][0]["direct"]["ok"])
+        self.assertFalse(mgr.is_quarantined("m_slow"))
+        self.assertEqual(mgr.load_state()["active_mirror"], "m_fast")
+        self.assertEqual(mgr.get_mirror("m_fast")["download_mode"], "direct")
+
+    def test_probe_slot_advance_reprobes_and_respects_hysteresis(self):
+        import datetime
+        emby_dl = self._emby()
+        srv_mgmt = self._new_server()
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+
+        now_box = [datetime.datetime(2026, 11, 25, 10, 5, 0)]
+        cfg = self._base_config(srv_mgmt.url, switch_threshold_percent=20, probe_samples=2)
+        mgr = emby_dl.MirrorManager(cfg, now_fn=lambda: now_box[0])
+        mgr.save_mirrors([
+            {
+                "name": "m1",
+                "server_url": srv1.url,
+                "username": "tester",
+                "access_token": "tok1",
+                "user_id": "user1",
+                "server_id": "srv",
+                "enabled": True,
+                "priority": 1,
+                "download_mode": "hls",
+            },
+            {
+                "name": "m2",
+                "server_url": srv2.url,
+                "username": "tester",
+                "access_token": "tok2",
+                "user_id": "user1",
+                "server_id": "srv",
+                "enabled": True,
+                "priority": 2,
+                "download_mode": "hls",
+            },
+        ])
+
+        # Slot 1 (10:00): m1 much faster than m2
+        srv1.state["hls_delay_s"] = 0.002
+        srv2.state["hls_delay_s"] = 0.08
+        sel1 = mgr.select_mirror_for_run()
+        self.assertEqual(sel1["mirror_name"], "m1")
+        switches_after_slot1 = mgr.load_state()["switches"]
+        self.assertEqual(len(switches_after_slot1), 1)
+        self.assertEqual(switches_after_slot1[0]["to"], "m1")
+
+        # Slot 2 (12:00): m2 only slightly faster (< 20% threshold) -> keep m1
+        now_box[0] = datetime.datetime(2026, 11, 25, 12, 5, 0)
+        srv1.state["hls_delay_s"] = 0.040
+        srv2.state["hls_delay_s"] = 0.038
+        sel2 = mgr.select_mirror_for_run()
+        self.assertEqual(sel2["mirror_name"], "m1")
+        self.assertEqual(len(mgr.load_state()["switches"]), 1)
+
+        # Slot 3 (14:00): m2 vastly faster (>= 20% threshold) -> switch to m2
+        now_box[0] = datetime.datetime(2026, 11, 25, 14, 5, 0)
+        srv1.state["hls_delay_s"] = 0.08
+        srv2.state["hls_delay_s"] = 0.002
+        sel3 = mgr.select_mirror_for_run()
+        self.assertEqual(sel3["mirror_name"], "m2")
+        switches = mgr.load_state()["switches"]
+        self.assertEqual(len(switches), 2)
+        self.assertEqual(switches[1]["from"], "m1")
+        self.assertEqual(switches[1]["to"], "m2")
+
+    def test_probe_skips_unresolvable_mirror_and_falls_back(self):
+        import contextlib
+        import datetime
+        import io
+        emby_dl = self._emby()
+        srv_mgmt = self._new_server()
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+
+        now_dt = datetime.datetime(2026, 11, 25, 10, 5, 0)
+        # Case A: no probe item resolves -> falls back to hourly profile -> last known-good -> mgmt
+        srv1.state["episodes"] = {}
+        srv2.state["episodes"] = {}
+        cfg = self._base_config(srv_mgmt.url, probe_samples=1)
+        mgr = emby_dl.MirrorManager(cfg, now_fn=lambda: now_dt)
+        mgr.save_mirrors([
+            {
+                "name": "m1",
+                "server_url": srv1.url,
+                "username": "tester",
+                "access_token": "tok1",
+                "user_id": "user1",
+                "server_id": "srv",
+                "enabled": True,
+                "priority": 1,
+                "download_mode": "direct",
+            },
+            {
+                "name": "m2",
+                "server_url": srv2.url,
+                "username": "tester",
+                "access_token": "tok2",
+                "user_id": "user1",
+                "server_id": "srv",
+                "enabled": True,
+                "priority": 2,
+                "download_mode": "direct",
+            },
+        ])
+
+        state = mgr.load_state()
+        state["active_mirror"] = "m1"
+        mgr.save_state(state)
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            sel_lkg = mgr.select_mirror_for_run()
+        self.assertEqual(sel_lkg["mirror_name"], "m1")
+        self.assertIsNotNone(sel_lkg["warning"])
+        self.assertTrue(stderr_buf.getvalue().strip())
+
+        # Hourly profile beats last known-good when historical measurement exists for current hour
+        state = mgr.load_state()
+        state["measurements"] = [
+            {
+                "ts": "2026-11-24T10:15:00",
+                "mirror": "m2",
+                "mode": "direct",
+                "bytes": 32768,
+                "elapsed_s": 0.1,
+                "bps": 327680.0,
+                "ok": True,
+                "error": None,
+            }
+        ]
+        mgr.save_state(state)
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            sel_prof = mgr.select_mirror_for_run()
+        self.assertEqual(sel_prof["mirror_name"], "m2")
+        self.assertIsNotNone(sel_prof["warning"])
+
+        state = mgr.load_state()
+        state["active_mirror"] = None
+        state["measurements"] = []
+        mgr.save_state(state)
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            sel_mgmt = mgr.select_mirror_for_run()
+        self.assertIsNone(sel_mgmt["mirror_name"])
+        self.assertEqual(sel_mgmt["config"]["server_url"], srv_mgmt.url)
+        self.assertIsNotNone(sel_mgmt["warning"])
+
+        # Case B: all mirrors fail probing (http500 on smallest episode e22)
+        srv1.state["episodes"] = make_state()["episodes"]
+        srv2.state["episodes"] = make_state()["episodes"]
+        srv1.state["http500"].add("e22")
+        srv2.state["http500"].add("e22")
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            sel_all_fail = mgr.select_mirror_for_run()
+        self.assertIsNone(sel_all_fail["mirror_name"])
+        self.assertEqual(sel_all_fail["config"]["server_url"], srv_mgmt.url)
+        self.assertIsNotNone(sel_all_fail["warning"])
+
+        # Case C: one mirror fails probing (m1 http500), m2 succeeds -> skips m1 and picks m2
+        srv2.state["http500"].discard("e22")
+        mgr.clear_quarantine("m1")
+        mgr.clear_quarantine("m2")
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            sel_partial = mgr.select_mirror_for_run()
+        self.assertEqual(sel_partial["mirror_name"], "m2")
+        self.assertIsNotNone(sel_partial["warning"])
+        self.assertTrue(mgr.is_quarantined("m1"))
+
+    def test_probe_measures_active_transfer_excluding_grace(self):
+        emby_dl = self._emby()
+        srv = self._new_server()
+        srv.state["hang_after_payload"].add("e11")
+
+        cfg = self._base_config(
+            srv.url, probe_bytes=32_768, probe_samples=1, probe_timeout_seconds=5
+        )
+        cfg["download_settings"]["completion_grace_seconds"] = 15
+        mgr = emby_dl.MirrorManager(cfg)
+        mirror = {
+            "name": "m_grace",
+            "server_url": srv.url,
+            "username": "tester",
+            "access_token": "tok1",
+            "user_id": "user1",
+            "server_id": "srv",
+            "enabled": True,
+            "priority": 1,
+            "download_mode": "direct",
+        }
+        t0 = time.monotonic()
+        res = mgr.probe_mirror(mirror, "direct", "e11", persist_token=False)
+        wall_elapsed = time.monotonic() - t0
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertLess(wall_elapsed, 3.0)
+        self.assertLess(res["samples"][0]["elapsed_s"], 3.0)
+        self.assertGreaterEqual(res["samples"][0]["bytes"], 32_768)
 
 
 if __name__ == "__main__":
