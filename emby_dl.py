@@ -2960,7 +2960,13 @@ class MirrorManager:
         if token:
             try:
                 api = EmbyAPI(self._probe_api_config(mirror))
-                user_info = api.get_user()
+                try:
+                    user_info = api.get_user()
+                except (NotFoundError, ServerError):
+                    if user_id:
+                        raise
+                    api._request_json("/Items?Limit=1")
+                    user_info = {}
                 verified = True
                 if user_info.get("Id"):
                     user_id = str(user_info["Id"])
@@ -6462,6 +6468,407 @@ def cmd_cache(args: argparse.Namespace, config: Dict[str, Any],
     return 0
 
 
+def _validate_mirror_mode_arg(mode_raw: str) -> str:
+    val = str(mode_raw or "").strip().lower()
+    if val == "http":
+        return "direct"
+    if val in ("hls", "direct"):
+        return val
+    raise UsageError(
+        f"Invalid mirror mode {mode_raw!r}; expected 'hls' or 'direct' (or 'http')."
+    )
+
+
+def _sanitize_mirror_secrets(
+    text: str,
+    mirrors: List[Dict[str, Any]],
+    config: Dict[str, Any],
+    extra: str = "",
+) -> str:
+    secrets = [str(m.get("access_token") or "") for m in mirrors]
+    secrets.append(str(config.get("access_token") or ""))
+    if extra:
+        secrets.append(extra)
+    return MirrorManager._sanitize_error(text, *secrets)
+
+
+def cmd_mirror(args: argparse.Namespace, config: Dict[str, Any],
+               json_output: bool) -> int:
+    mgr = MirrorManager(config)
+    action = (getattr(args, "action", None) or "list").strip().lower()
+    items = list(getattr(args, "items", []) or [])
+
+    if action == "list":
+        if items:
+            raise UsageError(
+                f"Unexpected argument(s) for 'mirror list': {' '.join(items)}"
+            )
+        mirrors = mgr.list_mirrors()
+        state = mgr.load_state()
+        active = state.get("active_mirror")
+        pinned = state.get("pinned")
+        measurements = state.get("measurements", [])
+        out: List[Dict[str, Any]] = []
+        for m in mirrors:
+            last_bps: Optional[float] = None
+            for meas in reversed(measurements):
+                if (
+                    isinstance(meas, dict)
+                    and meas.get("mirror") == m["name"]
+                    and meas.get("ok") is True
+                    and meas.get("bps") is not None
+                ):
+                    try:
+                        last_bps = float(meas["bps"])
+                    except (TypeError, ValueError):
+                        last_bps = None
+                    break
+            entry = mask_mirror_entry(m)
+            entry["active"] = (m["name"] == active)
+            entry["pinned"] = (m["name"] == pinned)
+            entry["last_bps"] = last_bps
+            entry["quarantined"] = mgr.is_quarantined(m["name"], state)
+            out.append(entry)
+
+        if json_output:
+            emit_json({
+                "mirrors": out,
+                "active_mirror": active,
+                "pinned": pinned,
+            })
+            return 0
+
+        if not out:
+            info(
+                f"No mirrors configured. Add one with: "
+                f"{PROG} mirror add <name> <url> --username <user>"
+            )
+            return 0
+        info(f"Mirrors ({len(out)}):")
+        for m in out:
+            flags = []
+            if m["active"]:
+                flags.append("active")
+            if m["pinned"]:
+                flags.append("pinned")
+            if not m.get("enabled", True):
+                flags.append("disabled")
+            if m["quarantined"]:
+                flags.append("quarantined")
+            flag_str = f" [{', '.join(flags)}]" if flags else ""
+            mode_str = m.get("download_mode") or "inherit"
+            bps_str = f"{human_bytes(m['last_bps'])}/s" if m["last_bps"] is not None else "n/a"
+            info(
+                f"  {m['name']}: {m['server_url']} "
+                f"(mode={mode_str}, priority={m.get('priority', 100)}, "
+                f"last_bps={bps_str}){flag_str}"
+            )
+        return 0
+
+    if action == "add":
+        if len(items) != 2:
+            raise UsageError(
+                f"Usage: {PROG} mirror add <name> <url> --username <user> "
+                "[--token TOKEN] [--mode hls|direct] [--priority N] [--enabled]"
+            )
+        name = items[0].strip()
+        raw_url = items[1].strip()
+        if not name:
+            raise UsageError("Mirror name cannot be empty.")
+        parsed_url = urllib.parse.urlparse(raw_url)
+        if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.netloc:
+            raise UsageError(
+                f"Invalid mirror URL {raw_url!r}; must start with http:// or https://."
+            )
+        url = raw_url.rstrip("/")
+
+        mirrors = mgr.list_mirrors()
+        if any(m["name"] == name for m in mirrors):
+            raise UsageError(f"Mirror {name!r} already exists.")
+
+        username = (getattr(args, "username", None) or "").strip()
+        if not username:
+            raise UsageError("mirror add requires --username <user>.")
+
+        raw_mode = getattr(args, "mode", None)
+        download_mode = (
+            _validate_mirror_mode_arg(raw_mode) if raw_mode is not None else ""
+        )
+        token = str(getattr(args, "token", None) or "")
+        priority_arg = getattr(args, "priority", None)
+        priority = int(100 if priority_arg is None else priority_arg)
+        enabled = bool(getattr(args, "enabled", True))
+
+        entry: Dict[str, Any] = {
+            "name": name,
+            "server_url": url,
+            "username": username,
+            "access_token": token,
+            "user_id": "",
+            "server_id": "",
+            "enabled": enabled,
+            "priority": priority,
+            "download_mode": download_mode,
+        }
+
+        if not token:
+            ok_auth, err = mgr.authenticate_mirror(entry, persist=False)
+            if not ok_auth:
+                msg = _sanitize_mirror_secrets(
+                    err or f"Authentication failed for mirror {name!r}.",
+                    mirrors,
+                    config,
+                )
+                if "--token" not in msg:
+                    msg += " Pass --token to provide an API token."
+                raise AuthError(msg)
+        else:
+            try:
+                probe_api = EmbyAPI(mgr._probe_api_config(entry))
+                pub = probe_api.get_public_info()
+                if pub.get("Id"):
+                    entry["server_id"] = str(pub["Id"])
+            except Exception:
+                pass
+
+        mirrors.append(entry)
+        mgr.save_mirrors(mirrors)
+        masked = mask_mirror_entry(entry)
+        if json_output:
+            emit_json({"action": "add", "mirror": masked})
+        else:
+            info(f"Added mirror {name!r} ({url}).")
+        return 0
+
+    if action == "remove":
+        if len(items) != 1:
+            raise UsageError(f"Usage: {PROG} mirror remove <name>")
+        name = items[0].strip()
+        mirrors = mgr.list_mirrors()
+        if not any(m["name"] == name for m in mirrors):
+            raise UsageError(f"Unknown mirror: {name!r}")
+        if len(mirrors) <= 1:
+            raise UsageError("Cannot remove the last remaining mirror.")
+        remaining = [m for m in mirrors if m["name"] != name]
+        mgr.save_mirrors(remaining)
+
+        state = mgr.load_state()
+        state_changed = False
+        if state.get("pinned") == name:
+            state["pinned"] = None
+            state_changed = True
+        if state.get("active_mirror") == name:
+            state["active_mirror"] = None
+            state_changed = True
+        if isinstance(state.get("quarantine"), dict) and name in state["quarantine"]:
+            state["quarantine"].pop(name, None)
+            state_changed = True
+        if state_changed:
+            mgr.save_state(state)
+
+        if json_output:
+            emit_json({
+                "action": "remove",
+                "removed": name,
+                "remaining": len(remaining),
+            })
+        else:
+            info(f"Removed mirror {name!r} ({len(remaining)} remaining).")
+        return 0
+
+    if action in ("enable", "disable"):
+        if len(items) != 1:
+            raise UsageError(f"Usage: {PROG} mirror {action} <name>")
+        name = items[0].strip()
+        mirrors = mgr.list_mirrors()
+        target = next((m for m in mirrors if m["name"] == name), None)
+        if target is None:
+            raise UsageError(f"Unknown mirror: {name!r}")
+        target["enabled"] = (action == "enable")
+        mgr.save_mirrors(mirrors)
+        masked = mask_mirror_entry(target)
+        if json_output:
+            emit_json({"action": action, "mirror": masked})
+        else:
+            verb = "Enabled" if action == "enable" else "Disabled"
+            info(f"{verb} mirror {name!r}.")
+        return 0
+
+    if action == "set-mode":
+        if len(items) != 2:
+            raise UsageError(f"Usage: {PROG} mirror set-mode <name> <hls|direct>")
+        name = items[0].strip()
+        norm_mode = _validate_mirror_mode_arg(items[1])
+        mirrors = mgr.list_mirrors()
+        target = next((m for m in mirrors if m["name"] == name), None)
+        if target is None:
+            raise UsageError(f"Unknown mirror: {name!r}")
+        target["download_mode"] = norm_mode
+        mgr.save_mirrors(mirrors)
+        masked = mask_mirror_entry(target)
+        if json_output:
+            emit_json({"action": "set-mode", "mirror": masked})
+        else:
+            info(f"Set download mode for mirror {name!r} to {norm_mode}.")
+        return 0
+
+    if action == "test":
+        names = items if items else None
+        include_disabled = bool(getattr(args, "all", False))
+        item_id = getattr(args, "item", None)
+        mirrors = mgr.list_mirrors()
+        report = mgr.probe_mirrors_for_test(
+            names=names,
+            include_disabled=include_disabled,
+            item_id=item_id,
+        )
+        if report.get("warning"):
+            report["warning"] = _sanitize_mirror_secrets(
+                str(report["warning"]), mirrors, config
+            )
+        for row in report.get("results", []):
+            for mode_key in ("hls", "direct"):
+                sub = row.get(mode_key)
+                if isinstance(sub, dict) and sub.get("error"):
+                    sub["error"] = _sanitize_mirror_secrets(
+                        str(sub["error"]), mirrors, config
+                    )
+
+        if json_output:
+            emit_json({"action": "test", **report})
+            return 0
+
+        if report.get("warning"):
+            warn(str(report["warning"]))
+        results = report.get("results", [])
+        if not results:
+            info("No mirror probe results.")
+            return 0
+
+        info(f"Mirror benchmark (probe item={report.get('item_id') or 'n/a'}):")
+        info(f"  {'Mirror':<16} {'Mode':<8} {'HLS':<18} {'Direct':<18} {'Best'}")
+
+        def _fmt_col(res: Dict[str, Any]) -> str:
+            if res.get("ok") and res.get("median_bps") is not None:
+                return f"{human_bytes(res['median_bps'])}/s"
+            err_text = str(res.get("error") or "failed")
+            if len(err_text) > 14:
+                err_text = err_text[:11] + "..."
+            return f"FAIL ({err_text})"
+
+        for row in results:
+            best_str = (
+                f"{human_bytes(row['best_bps'])}/s"
+                if row.get("best_bps") is not None
+                else "n/a"
+            )
+            info(
+                f"  {row['mirror']:<16} "
+                f"{row.get('configured_mode', ''):<8} "
+                f"{_fmt_col(row.get('hls') or {}):<18} "
+                f"{_fmt_col(row.get('direct') or {}):<18} "
+                f"{best_str}"
+            )
+        return 0
+
+    if action == "set":
+        if len(items) != 1:
+            raise UsageError(f"Usage: {PROG} mirror set <name>")
+        name = items[0].strip()
+        mirror = mgr.get_mirror(name)
+        if mirror is None:
+            raise UsageError(f"Unknown mirror: {name!r}")
+        if not mirror.get("enabled", True):
+            raise UsageError(
+                f"Mirror {name!r} is disabled; enable it first with "
+                f"'{PROG} mirror enable {name}'."
+            )
+        state = mgr.load_state()
+        state["pinned"] = name
+        mgr.save_state(state)
+        if json_output:
+            emit_json({"action": "set", "pinned": name})
+        else:
+            info(f"Pinned mirror to {name!r}.")
+        return 0
+
+    if action == "auto":
+        if items:
+            raise UsageError(f"Usage: {PROG} mirror auto")
+        state = mgr.load_state()
+        state["pinned"] = None
+        mgr.save_state(state)
+        if json_output:
+            emit_json({"action": "auto", "pinned": None})
+        else:
+            info("Cleared pinned mirror; automatic mirror selection restored.")
+        return 0
+
+    if action == "status":
+        if items:
+            raise UsageError(f"Usage: {PROG} mirror status")
+        raw_mirrors = mgr.list_mirrors()
+        masked_mirrors = [mask_mirror_entry(m) for m in raw_mirrors]
+        state = mgr.load_state()
+        recent_measurements: List[Dict[str, Any]] = []
+        for meas in state.get("measurements", [])[-20:]:
+            entry = copy.deepcopy(meas)
+            if entry.get("error"):
+                entry["error"] = _sanitize_mirror_secrets(
+                    str(entry["error"]), raw_mirrors, config
+                )
+            recent_measurements.append(entry)
+        quarantine_map: Dict[str, Any] = {}
+        for q_name, q_val in (state.get("quarantine") or {}).items():
+            q_copy = copy.deepcopy(q_val)
+            if isinstance(q_copy, dict) and q_copy.get("reason"):
+                q_copy["reason"] = _sanitize_mirror_secrets(
+                    str(q_copy["reason"]), raw_mirrors, config
+                )
+            quarantine_map[q_name] = q_copy
+
+        payload = {
+            "enabled": bool(mgr.settings.get("enabled", False)),
+            "current_slot": mgr.current_slot(),
+            "active_mirror": state.get("active_mirror"),
+            "pinned": state.get("pinned"),
+            "mirrors": masked_mirrors,
+            "hourly_profile": mgr.hourly_profile(state),
+            "measurements": recent_measurements,
+            "switches": copy.deepcopy(state.get("switches", [])[-20:]),
+            "quarantine": quarantine_map,
+        }
+        if json_output:
+            emit_json(payload)
+            return 0
+
+        info(f"Mirror selection: {'enabled' if payload['enabled'] else 'disabled'}")
+        info(f"Current slot:     {payload['current_slot']}")
+        info(f"Active mirror:    {payload['active_mirror'] or '(none)'}")
+        info(f"Pinned mirror:    {payload['pinned'] or '(auto)'}")
+        info(f"Configured:       {len(masked_mirrors)} mirror(s)")
+        if quarantine_map:
+            info("Quarantined:")
+            for q_name, q_info in sorted(quarantine_map.items()):
+                if isinstance(q_info, dict):
+                    info(
+                        f"  {q_name}: until {q_info.get('until', '?')} "
+                        f"({q_info.get('reason', '')})"
+                    )
+                else:
+                    info(f"  {q_name}: {q_info}")
+        if payload["switches"]:
+            info("Recent switches:")
+            for sw in payload["switches"][-5:]:
+                info(
+                    f"  {sw.get('ts', '?')}: {sw.get('from') or '(none)'} -> "
+                    f"{sw.get('to', '?')} ({sw.get('reason', '')})"
+                )
+        return 0
+
+    raise UsageError(f"Unknown mirror action: {action!r}")
+
+
 def cmd_auth(args: argparse.Namespace, config: Dict[str, Any],
              json_output: bool) -> int:
     api = make_api(config)
@@ -6799,6 +7206,7 @@ def cmd_doctor(args: argparse.Namespace, config: Dict[str, Any],
 KNOWN_COMMANDS = {
     "search", "list", "dataset", "config", "download", "plan", "status",
     "verify", "watch", "auth", "login", "doctor", "init", "queue", "cache",
+    "mirror",
 }
 GLOBAL_VALUE_FLAGS = {"--config", "-c", "--downloads-dir"}
 GLOBAL_BOOL_FLAGS = {"--json"}
@@ -6806,12 +7214,14 @@ VALUE_FLAGS = {
     "--series-id", "--progress", "--interval", "--webhook",
     "--username", "--password", "--limit", "--source", "--server-url",
     "--file", "-f", "--series",
+    "--mirror", "--token", "--mode", "--priority", "--item",
 }
 ALL_VALUE_FLAGS = GLOBAL_VALUE_FLAGS | VALUE_FLAGS
 KNOWN_FLAGS = ALL_VALUE_FLAGS | {
     "--json", "--fix", "--once", "--notify", "--stats", "--rebuild",
     "--prune", "--check", "--sync", "--dedupe", "--reset-caps",
     "--include-specials", "--help", "-h", "--version", "-V",
+    "--no-mirror-switch", "--enabled", "--all",
 }
 
 
@@ -7223,6 +7633,44 @@ Subcommand Help:
     init_cmd.add_argument("--password", help="Password")
     add_json(init_cmd)
 
+    mirror_cmd = sub.add_parser(
+        "mirror",
+        help="Manage download mirrors and benchmark throughput",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Actions:
+  list                                 List mirrors and status
+  add NAME URL --username USER [...]   Add a mirror
+  remove NAME                          Remove a mirror
+  enable NAME / disable NAME           Toggle a mirror
+  set-mode NAME hls|direct             Set per-mirror download mode
+  test [NAME ...] [--all] [--item ID]  Benchmark HLS and Direct throughput
+  set NAME                             Pin downloads to a mirror
+  auto                                 Restore automatic mirror selection
+  status                               Show slot, active/pinned mirror, profile, and quarantine
+        """,
+    )
+    mirror_cmd.add_argument(
+        "action",
+        nargs="?",
+        default="list",
+        choices=["list", "add", "remove", "enable", "disable",
+                 "set-mode", "test", "set", "auto", "status"],
+        help="Mirror action (default: list)",
+    )
+    mirror_cmd.add_argument("items", nargs="*", help="Action arguments")
+    mirror_cmd.add_argument("--username", help="Username for mirror authentication")
+    mirror_cmd.add_argument("--token", help="API access token for mirror")
+    mirror_cmd.add_argument("--mode", help="Download mode: hls or direct")
+    mirror_cmd.add_argument("--priority", type=int, default=100,
+                            help="Tie-break priority (lower is preferred, default 100)")
+    mirror_cmd.add_argument("--enabled", action="store_true", default=True,
+                            help="Enable mirror when adding (default: enabled)")
+    mirror_cmd.add_argument("--all", action="store_true",
+                            help="Include disabled mirrors when testing")
+    mirror_cmd.add_argument("--item", help="Explicit probe item ID for 'mirror test'")
+    add_json(mirror_cmd)
+
     return parser
 
 
@@ -7298,6 +7746,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_doctor(args, config, json_output)
         if args.command == "login":
             return cmd_login(args, config, json_output)
+        if args.command == "mirror":
+            return cmd_mirror(args, config, json_output)
         parser.print_help()
         return 0
     except ToolError as exc:

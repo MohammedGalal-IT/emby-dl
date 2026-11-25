@@ -2312,5 +2312,327 @@ class MirrorProbeTests(unittest.TestCase):
         self.assertGreaterEqual(res["samples"][0]["bytes"], 32_768)
 
 
+class MirrorCliTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = Path(tempfile.mkdtemp(prefix="emby_dl_mirror_cli_"))
+        self.config_dir = self.tempdir / "cfg"
+        self.downloads_dir = self.tempdir / "dl"
+        self.config_dir.mkdir()
+        self.downloads_dir.mkdir()
+        self.config_path = self.config_dir / "config.json"
+        self.mirrors_path = self.config_dir / "mirrors.json"
+        self.state_path = self.downloads_dir / "mirror_state.json"
+        self.servers = []
+        self.mgmt_server = self._new_server()
+        self.write_config()
+
+    def tearDown(self):
+        for srv in self.servers:
+            srv.stop()
+        shutil.rmtree(self.tempdir, ignore_errors=True)
+
+    def _new_server(self) -> FakeServer:
+        srv = FakeServer()
+        self.servers.append(srv)
+        return srv
+
+    def write_config(self, **overrides):
+        config = {
+            "server_url": self.mgmt_server.url,
+            "server_id": "srv",
+            "user_id": "user1",
+            "access_token": "mgmt-token",
+            "username": "tester",
+            "downloads_path": str(self.downloads_dir),
+            "download_settings": {
+                "download_mode": "direct",
+                "speed_limit_bytes": 5000,
+                "speed_time_seconds": 1,
+                "max_retries": 1,
+                "retry_delay_seconds": 0,
+                "retry_backoff_initial_seconds": 0,
+                "retry_backoff_max_seconds": 0,
+                "api_timeout_seconds": 5,
+                "api_retries": 0,
+                "head_timeout_seconds": 2,
+            },
+            "mirror_selection": {
+                "enabled": True,
+                "interval_hours": 2,
+                "switch_threshold_percent": 20,
+                "quarantine_minutes": 30,
+                "probe_bytes": 32_768,
+                "probe_samples": 2,
+                "probe_timeout_seconds": 10,
+            },
+        }
+        config = deep_merge(config, overrides)
+        self.config_path.write_text(
+            json.dumps(config, ensure_ascii=False), encoding="utf-8"
+        )
+        os.chmod(self.config_path, 0o600)
+        return config
+
+    def run_tool(self, *args, env=None):
+        command = [sys.executable, str(TOOL), "--config", str(self.config_path), *args]
+        full_env = dict(os.environ)
+        if env:
+            full_env.update(env)
+        return subprocess.run(
+            command, capture_output=True, text=True, timeout=120, env=full_env
+        )
+
+    @staticmethod
+    def last_json(output: str):
+        for line in reversed(output.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                continue
+        raise AssertionError(f"no JSON in output:\n{output}")
+
+    def test_mirror_add_list_enable_disable_set_mode_remove(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+
+        # Empty list should NOT be parsed as implicit download
+        res_empty = self.run_tool("mirror", "list", "--json")
+        self.assertEqual(res_empty.returncode, 0, res_empty.stderr)
+        data_empty = self.last_json(res_empty.stdout)
+        self.assertEqual(data_empty["mirrors"], [])
+
+        # Add m1 with --mode http (normalized to direct) and verify 0600 file
+        res_add1 = self.run_tool(
+            "mirror", "add", "m1", srv1.url,
+            "--username", "tester", "--token", "tok-one",
+            "--mode", "http", "--priority", "1", "--enabled", "--json",
+        )
+        self.assertEqual(res_add1.returncode, 0, res_add1.stderr + res_add1.stdout)
+        add1_json = self.last_json(res_add1.stdout)
+        self.assertEqual(add1_json["mirror"]["name"], "m1")
+        self.assertEqual(add1_json["mirror"]["download_mode"], "direct")
+        self.assertEqual(add1_json["mirror"]["access_token"], "***hidden***")
+        self.assertEqual(os.stat(self.mirrors_path).st_mode & 0o777, 0o600)
+
+        # Reject invalid mode and invalid URL and duplicate name with exit 4
+        res_bad_mode = self.run_tool(
+            "mirror", "add", "m_bad", srv2.url,
+            "--username", "tester", "--token", "tok", "--mode", "ftp", "--json",
+        )
+        self.assertEqual(res_bad_mode.returncode, 4)
+
+        res_bad_url = self.run_tool(
+            "mirror", "add", "m_bad2", "ftp://example.com",
+            "--username", "tester", "--token", "tok", "--json",
+        )
+        self.assertEqual(res_bad_url.returncode, 4)
+
+        res_dup = self.run_tool(
+            "mirror", "add", "m1", srv2.url,
+            "--username", "tester", "--token", "tok", "--json",
+        )
+        self.assertEqual(res_dup.returncode, 4)
+
+        # Add m2 via passwordless auth (omitting --token)
+        srv2.state["allow_passwordless"] = True
+        srv2.state["access_token"] = "auto-tok-two"
+        res_add2 = self.run_tool(
+            "mirror", "add", "m2", srv2.url,
+            "--username", "tester", "--mode", "hls", "--priority", "2", "--json",
+        )
+        self.assertEqual(res_add2.returncode, 0, res_add2.stderr + res_add2.stdout)
+
+        # List shows both mirrors with masked tokens
+        res_list = self.run_tool("mirror", "list", "--json")
+        self.assertEqual(res_list.returncode, 0, res_list.stderr)
+        listed = {m["name"]: m for m in self.last_json(res_list.stdout)["mirrors"]}
+        self.assertEqual(set(listed), {"m1", "m2"})
+        self.assertEqual(listed["m1"]["download_mode"], "direct")
+        self.assertEqual(listed["m2"]["download_mode"], "hls")
+        self.assertEqual(listed["m1"]["access_token"], "***hidden***")
+        self.assertEqual(listed["m2"]["access_token"], "***hidden***")
+
+        # Disable / Enable / Set-mode
+        res_dis = self.run_tool("mirror", "disable", "m2", "--json")
+        self.assertEqual(res_dis.returncode, 0, res_dis.stderr)
+        listed = {
+            m["name"]: m
+            for m in self.last_json(self.run_tool("mirror", "list", "--json").stdout)["mirrors"]
+        }
+        self.assertFalse(listed["m2"]["enabled"])
+
+        res_en = self.run_tool("mirror", "enable", "m2", "--json")
+        self.assertEqual(res_en.returncode, 0, res_en.stderr)
+        listed = {
+            m["name"]: m
+            for m in self.last_json(self.run_tool("mirror", "list", "--json").stdout)["mirrors"]
+        }
+        self.assertTrue(listed["m2"]["enabled"])
+
+        res_mode = self.run_tool("mirror", "set-mode", "m2", "http", "--json")
+        self.assertEqual(res_mode.returncode, 0, res_mode.stderr)
+        listed = {
+            m["name"]: m
+            for m in self.last_json(self.run_tool("mirror", "list", "--json").stdout)["mirrors"]
+        }
+        self.assertEqual(listed["m2"]["download_mode"], "direct")
+
+        res_mode_bad = self.run_tool("mirror", "set-mode", "m2", "rsync", "--json")
+        self.assertEqual(res_mode_bad.returncode, 4)
+
+        # Pin m1 and mark active, then remove m1 -> clears pinned & active_mirror
+        self.run_tool("mirror", "set", "m1", "--json")
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        state["active_mirror"] = "m1"
+        self.state_path.write_text(json.dumps(state), encoding="utf-8")
+
+        res_rm1 = self.run_tool("mirror", "remove", "m1", "--json")
+        self.assertEqual(res_rm1.returncode, 0, res_rm1.stderr)
+        state_after = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertIsNone(state_after["pinned"])
+        self.assertIsNone(state_after["active_mirror"])
+
+        # Removing the last mirror is refused with exit 4
+        res_rm2 = self.run_tool("mirror", "remove", "m2", "--json")
+        self.assertEqual(res_rm2.returncode, 4)
+        listed_final = self.last_json(self.run_tool("mirror", "list", "--json").stdout)["mirrors"]
+        self.assertEqual([m["name"] for m in listed_final], ["m2"])
+
+    def test_mirror_set_and_auto_pin_lifecycle(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        self.run_tool("mirror", "add", "m1", srv1.url, "--username", "tester", "--token", "t1")
+        self.run_tool("mirror", "add", "m2", srv2.url, "--username", "tester", "--token", "t2")
+
+        res_set = self.run_tool("mirror", "set", "m2", "--json")
+        self.assertEqual(res_set.returncode, 0, res_set.stderr)
+        self.assertEqual(self.last_json(res_set.stdout)["pinned"], "m2")
+
+        res_status = self.run_tool("mirror", "status", "--json")
+        self.assertEqual(res_status.returncode, 0, res_status.stderr)
+        st = self.last_json(res_status.stdout)
+        self.assertTrue(st["enabled"])
+        self.assertEqual(st["pinned"], "m2")
+        self.assertIn("current_slot", st)
+        self.assertIn("active_mirror", st)
+        self.assertIn("hourly_profile", st)
+        self.assertIn("measurements", st)
+        self.assertIn("switches", st)
+        self.assertIn("quarantine", st)
+
+        res_auto = self.run_tool("mirror", "auto", "--json")
+        self.assertEqual(res_auto.returncode, 0, res_auto.stderr)
+        self.assertIsNone(self.last_json(res_auto.stdout)["pinned"])
+
+        st_after = self.last_json(self.run_tool("mirror", "status", "--json").stdout)
+        self.assertIsNone(st_after["pinned"])
+
+        # Unknown or disabled mirror cannot be pinned
+        self.assertEqual(self.run_tool("mirror", "set", "missing", "--json").returncode, 4)
+        self.run_tool("mirror", "disable", "m2", "--json")
+        self.assertEqual(self.run_tool("mirror", "set", "m2", "--json").returncode, 4)
+
+    def test_mirror_test_reports_hls_and_direct_without_changing_selection(self):
+        srv_fast = self._new_server()
+        srv_slow = self._new_server()
+        srv_fast.state["hls_delay_s"] = 0.002
+        srv_fast.state["chunk_delay_s"] = 0.0
+        srv_slow.state["hls_delay_s"] = 0.04
+        srv_slow.state["chunk_delay_s"] = 0.015
+        srv_slow.state["chunk_size"] = 4096
+
+        self.run_tool(
+            "mirror", "add", "m_fast", srv_fast.url,
+            "--username", "tester", "--token", "t1", "--mode", "hls", "--priority", "1",
+        )
+        self.run_tool(
+            "mirror", "add", "m_slow", srv_slow.url,
+            "--username", "tester", "--token", "t2", "--mode", "direct", "--priority", "2",
+        )
+        # Seed active_mirror as m_slow
+        self.state_path.write_text(
+            json.dumps({"version": 1, "active_mirror": "m_slow", "pinned": None}),
+            encoding="utf-8",
+        )
+
+        res_test = self.run_tool("mirror", "test", "--json")
+        self.assertEqual(res_test.returncode, 0, res_test.stderr + res_test.stdout)
+        payload = self.last_json(res_test.stdout)
+        results = payload["results"]
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["mirror"], "m_fast")
+        for row in results:
+            self.assertTrue(row["hls"]["ok"], row["hls"])
+            self.assertTrue(row["direct"]["ok"], row["direct"])
+            self.assertGreater(row["hls"]["median_bps"], 0)
+            self.assertGreater(row["direct"]["median_bps"], 0)
+
+        # Selection and configured download_mode remain untouched
+        state_after = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state_after["active_mirror"], "m_slow")
+        listed = {
+            m["name"]: m
+            for m in self.last_json(self.run_tool("mirror", "list", "--json").stdout)["mirrors"]
+        }
+        self.assertEqual(listed["m_fast"]["download_mode"], "hls")
+        self.assertEqual(listed["m_slow"]["download_mode"], "direct")
+
+    def test_mirror_outputs_mask_tokens(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        secret = "super-secret-token-123"
+        self.mirrors_path.write_text(
+            json.dumps({
+                "version": 1,
+                "mirrors": [
+                    {
+                        "name": "m1",
+                        "server_url": srv1.url,
+                        "username": "tester",
+                        "access_token": secret,
+                        "user_id": "user1",
+                        "server_id": "srv",
+                        "enabled": True,
+                        "priority": 1,
+                        "download_mode": "direct",
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+        os.chmod(self.mirrors_path, 0o600)
+
+        res_list = self.run_tool("mirror", "list", "--json")
+        self.assertEqual(res_list.returncode, 0, res_list.stderr)
+        self.assertNotIn(secret, res_list.stdout)
+        self.assertNotIn(secret, res_list.stderr)
+        self.assertIn("***hidden***", res_list.stdout)
+
+        res_status = self.run_tool("mirror", "status", "--json")
+        self.assertEqual(res_status.returncode, 0, res_status.stderr)
+        self.assertNotIn(secret, res_status.stdout)
+        self.assertNotIn(secret, res_status.stderr)
+        self.assertIn("***hidden***", res_status.stdout)
+
+        res_test = self.run_tool("mirror", "test", "--json")
+        self.assertEqual(res_test.returncode, 0, res_test.stderr)
+        self.assertNotIn(secret, res_test.stdout)
+        self.assertNotIn(secret, res_test.stderr)
+
+        # Failing mirror add auth case (no --token, passwordless disabled)
+        srv2.state["allow_passwordless"] = False
+        res_fail_add = self.run_tool(
+            "mirror", "add", "m_fail", srv2.url, "--username", "tester", "--json",
+        )
+        self.assertNotEqual(res_fail_add.returncode, 0)
+        self.assertNotIn(secret, res_fail_add.stdout)
+        self.assertNotIn(secret, res_fail_add.stderr)
+        err_payload = self.last_json(res_fail_add.stdout)
+        self.assertIn("--token", err_payload["error"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
