@@ -114,7 +114,7 @@ _emby_dl_completions() {
             if [[ -z "$m_action" && "$cur" != -* ]]; then
                 COMPREPLY=($(compgen -W "$mirror_actions" -- "$cur"))
             elif [[ "$m_action" == "set-mode" && "$cur" != -* ]]; then
-                COMPREPLY=($(compgen -W "hls direct $mirror_opts" -- "$cur"))
+                COMPREPLY=($(compgen -W "hls direct" -- "$cur"))
             else
                 COMPREPLY=($(compgen -W "$mirror_opts" -- "$cur"))
             fi

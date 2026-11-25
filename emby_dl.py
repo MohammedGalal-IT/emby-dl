@@ -2621,7 +2621,14 @@ class MirrorManager:
             DEFAULT_CONFIG["mirror_selection"],
             raw_ms if isinstance(raw_ms, dict) else {},
         )
-        config_dir = config.get("_config_dir") or os.path.dirname(get_user_config_path())
+        config_dir = (
+            config.get("_config_dir")
+            or (
+                os.path.dirname(os.path.abspath(config["_config_path"]))
+                if config.get("_config_path")
+                else os.path.dirname(get_user_config_path())
+            )
+        )
         self.registry_path = os.path.join(os.path.abspath(config_dir), MIRRORS_FILENAME)
         self.downloads_path = get_downloads_path(config)
         self.state_path = os.path.join(self.downloads_path, MIRROR_STATE_FILENAME)
@@ -2865,7 +2872,7 @@ class MirrorManager:
         mirror_arg: Optional[str] = None,
         no_mirror_switch: bool = False,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
-        if mirror_arg:
+        if mirror_arg is not None:
             mirror = self.get_mirror(mirror_arg)
             if mirror is None:
                 raise UsageError(f"Unknown mirror: {mirror_arg!r}")
@@ -3329,12 +3336,12 @@ class MirrorManager:
                         sample_ok = (
                             bytes_dl > 0
                             and elapsed_s > 0
+                            and DownloadEngine._content_type_ok(content_type)
                             and (
                                 probe_stopped
                                 or (
                                     rc == 0
                                     and (http_code == 0 or 200 <= http_code < 400)
-                                    and DownloadEngine._content_type_ok(content_type)
                                 )
                             )
                         )
@@ -3351,11 +3358,12 @@ class MirrorManager:
                                 "error": None,
                             })
                         else:
-                            err_detail = (
-                                f"HTTP {http_code}"
-                                if http_code >= 400
-                                else (res.get("stderr") or f"curl rc={rc}")
-                            )
+                            if http_code >= 400:
+                                err_detail = f"HTTP {http_code}"
+                            elif content_type and not DownloadEngine._content_type_ok(content_type):
+                                err_detail = f"unexpected content-type: {content_type}"
+                            else:
+                                err_detail = res.get("stderr") or f"curl rc={rc}"
                             samples.append({
                                 "ts": ts,
                                 "mirror": mirror_name,
@@ -3712,27 +3720,9 @@ class MirrorManager:
                     active_mirror.get("download_mode") or base_mode, default="hls"
                 )
                 slot_dt = _parse_mirror_iso_dt(slot)
-                slot_bps: List[float] = []
-                any_bps: List[float] = []
-                for meas in state.get("measurements", []):
-                    if (
-                        isinstance(meas, dict)
-                        and meas.get("ok") is True
-                        and meas.get("mirror") == active_name
-                        and _normalize_mirror_mode(meas.get("mode"), default=eff_mode)
-                        == eff_mode
-                        and meas.get("bps") is not None
-                    ):
-                        val = float(meas["bps"])
-                        any_bps.append(val)
-                        ts_dt = _parse_mirror_iso_dt(meas.get("ts"))
-                        if slot_dt is not None and ts_dt is not None and ts_dt >= slot_dt:
-                            slot_bps.append(val)
-                measured_bps: Optional[float] = None
-                if slot_bps:
-                    measured_bps = float(statistics.median(slot_bps))
-                elif any_bps:
-                    measured_bps = any_bps[-1]
+                measured_bps = self._latest_ok_bps(
+                    state, active_name, eff_mode, slot_dt=slot_dt
+                )
                 return {
                     "mode": "auto",
                     "mirror_name": active_name,
@@ -3745,12 +3735,14 @@ class MirrorManager:
 
         probe_errors: List[str] = []
         authed_mirrors: List[Tuple[Dict[str, Any], EmbyAPI]] = []
+        auth_failed_mirrors: Set[str] = set()
         now_dt = self._local_now()
         quarantine_minutes = max(0, int(self.settings.get("quarantine_minutes", 30)))
 
         for m in eligible:
             ok_auth, auth_err = self.authenticate_mirror(m, persist=True)
             if not ok_auth:
+                auth_failed_mirrors.add(m["name"])
                 err_msg = auth_err or "Authentication failed"
                 probe_errors.append(f"{m['name']}: {err_msg}")
                 state.setdefault("quarantine", {})[m["name"]] = {
@@ -3848,6 +3840,7 @@ class MirrorManager:
             if m.get("enabled", True)
             and m["name"] not in excluded
             and m["name"] not in pre_quarantined
+            and m["name"] not in auth_failed_mirrors
         ]
 
         hour = now_dt.hour
@@ -5968,17 +5961,16 @@ def cmd_download(args: argparse.Namespace, config: Dict[str, Any],
             "[spec...], --series-id <id>, or -f <queue_file>)."
         )
 
+    mirror_arg = getattr(args, "mirror", None)
+    no_mirror_switch = bool(getattr(args, "no_mirror_switch", False))
     mgr = MirrorManager(config)
-    selection_info = mgr.select_mirror_for_run(
-        mirror_arg=getattr(args, "mirror", None),
-        no_mirror_switch=bool(getattr(args, "no_mirror_switch", False)),
+    mgr.resolve_selection_override(
+        mirror_arg=mirror_arg, no_mirror_switch=no_mirror_switch
     )
-    run_config = selection_info["config"]
+    source_spec = parse_source_spec(getattr(args, "source", "1"))
 
+    queue: List[QueueItem] = []
     if queue_file or series_list or has_delimiter:
-        api = make_api(run_config)
-        dataset = DatasetManager(get_downloads_path(run_config))
-        queue: List[QueueItem] = []
         if queue_file:
             queue.extend(load_queue_from_file(queue_file))
         if series_list:
@@ -5992,30 +5984,41 @@ def cmd_download(args: argparse.Namespace, config: Dict[str, Any],
                 qi = parse_series_and_spec_line(part)
                 if qi:
                     queue.append(qi)
-        if queue:
-            progress_mode = "json" if json_output else (getattr(args, "progress", None) or "auto")
-            if getattr(args, "notify", False):
-                run_config.setdefault("notifications", {})["desktop"] = True
-            webhook = getattr(args, "webhook", None)
-            if webhook:
-                run_config.setdefault("notifications", {})["webhook_url"] = webhook
-            notify_summary = bool(
-                getattr(args, "notify", False) or webhook
-                or run_config.get("notifications", {}).get("desktop")
-                or run_config.get("notifications", {}).get("webhook_url")
-                or run_config.get("notifications", {}).get("telegram_bot_token")
-            )
-            return execute_queue(api, dataset, run_config, queue, progress_mode,
-                                 json_output, notify_summary=notify_summary,
-                                 selection_info=selection_info,
-                                 mirror_manager=mgr)
 
-    api = make_api(run_config)
+    if queue:
+        selection_info = mgr.select_mirror_for_run(
+            mirror_arg=mirror_arg, no_mirror_switch=no_mirror_switch
+        )
+        run_config = selection_info["config"]
+        api = make_api(run_config)
+        dataset = DatasetManager(get_downloads_path(run_config))
+        progress_mode = "json" if json_output else (getattr(args, "progress", None) or "auto")
+        if getattr(args, "notify", False):
+            run_config.setdefault("notifications", {})["desktop"] = True
+        webhook = getattr(args, "webhook", None)
+        if webhook:
+            run_config.setdefault("notifications", {})["webhook_url"] = webhook
+        notify_summary = bool(
+            getattr(args, "notify", False) or webhook
+            or run_config.get("notifications", {}).get("desktop")
+            or run_config.get("notifications", {}).get("webhook_url")
+            or run_config.get("notifications", {}).get("telegram_bot_token")
+        )
+        return execute_queue(api, dataset, run_config, queue, progress_mode,
+                             json_output, notify_summary=notify_summary,
+                             selection_info=selection_info,
+                             mirror_manager=mgr)
+
     series_name, spec_tokens = normalize_series_selection(
         getattr(args, "series", None), resolution_for(args), series_id)
-    series = resolve_series_item(api, series_name, series_id)
     selection = parse_selection(spec_tokens)
-    source_spec = parse_source_spec(getattr(args, "source", "1"))
+
+    selection_info = mgr.select_mirror_for_run(
+        mirror_arg=mirror_arg, no_mirror_switch=no_mirror_switch
+    )
+    run_config = selection_info["config"]
+    api = make_api(run_config)
+    series = resolve_series_item(api, series_name, series_id)
     dataset = DatasetManager(get_downloads_path(run_config))
     plan = build_plan(api, dataset, run_config, series, selection,
                       resolve_unknown_sizes=False, source_spec=source_spec,
@@ -7168,12 +7171,12 @@ def cmd_mirror(args: argparse.Namespace, config: Dict[str, Any],
         names = items if items else None
         include_disabled = bool(getattr(args, "all", False))
         item_id = getattr(args, "item", None)
-        mirrors = mgr.list_mirrors()
         report = mgr.probe_mirrors_for_test(
             names=names,
             include_disabled=include_disabled,
             item_id=item_id,
         )
+        mirrors = mgr.list_mirrors()
         if report.get("warning"):
             report["warning"] = _sanitize_mirror_secrets(
                 str(report["warning"]), mirrors, config
@@ -7204,8 +7207,8 @@ def cmd_mirror(args: argparse.Namespace, config: Dict[str, Any],
             if res.get("ok") and res.get("median_bps") is not None:
                 return f"{human_bytes(res['median_bps'])}/s"
             err_text = str(res.get("error") or "failed")
-            if len(err_text) > 14:
-                err_text = err_text[:11] + "..."
+            if len(err_text) > 11:
+                err_text = err_text[:8] + "..."
             return f"FAIL ({err_text})"
 
         for row in results:
@@ -7279,6 +7282,15 @@ def cmd_mirror(args: argparse.Namespace, config: Dict[str, Any],
                 )
             quarantine_map[q_name] = q_copy
 
+        recent_switches: List[Dict[str, Any]] = []
+        for sw in state.get("switches", [])[-20:]:
+            sw_copy = copy.deepcopy(sw)
+            if isinstance(sw_copy, dict) and sw_copy.get("reason"):
+                sw_copy["reason"] = _sanitize_mirror_secrets(
+                    str(sw_copy["reason"]), raw_mirrors, config
+                )
+            recent_switches.append(sw_copy)
+
         payload = {
             "enabled": bool(mgr.settings.get("enabled", False)),
             "current_slot": mgr.current_slot(),
@@ -7287,7 +7299,7 @@ def cmd_mirror(args: argparse.Namespace, config: Dict[str, Any],
             "mirrors": masked_mirrors,
             "hourly_profile": mgr.hourly_profile(state),
             "measurements": recent_measurements,
-            "switches": copy.deepcopy(state.get("switches", [])[-20:]),
+            "switches": recent_switches,
             "quarantine": quarantine_map,
         }
         if json_output:

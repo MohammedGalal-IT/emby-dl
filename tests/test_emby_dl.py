@@ -1802,6 +1802,10 @@ class MirrorManagerUnitTests(unittest.TestCase):
         with self.assertRaises(emby_dl.UsageError):
             mgr_disabled.resolve_selection_override(mirror_arg="nope")
 
+        # empty --mirror "" raises UsageError instead of silently falling through
+        with self.assertRaises(emby_dl.UsageError):
+            mgr_disabled.resolve_selection_override(mirror_arg="")
+
         # enabled=True with no pin -> auto
         state["pinned"] = None
         mgr_disabled.save_state(state)
@@ -2315,6 +2319,175 @@ class MirrorProbeTests(unittest.TestCase):
         self.assertLess(res["samples"][0]["elapsed_s"], 3.0)
         self.assertGreaterEqual(res["samples"][0]["bytes"], 32_768)
 
+    def test_auth_failed_mirror_excluded_from_fallback_pool(self):
+        emby_dl = self._emby()
+        srv_mgmt = self._new_server()
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+
+        # m1 fails auth (401/403), m2 passes auth but fails probing (http500 on e22)
+        srv1.state["allow_passwordless"] = False
+        srv1.state["reject_tokens"].add("bad-tok-1")
+        srv2.state["http500"].add("e22")
+
+        now_dt = emby_dl.datetime.datetime(2026, 11, 25, 10, 5, 0)
+        cfg = self._base_config(srv_mgmt.url, probe_samples=1)
+        mgr = emby_dl.MirrorManager(cfg, now_fn=lambda: now_dt)
+        mgr.save_mirrors([
+            {
+                "name": "m1",
+                "server_url": srv1.url,
+                "username": "tester",
+                "access_token": "bad-tok-1",
+                "user_id": "user1",
+                "server_id": "srv",
+                "enabled": True,
+                "priority": 1,
+                "download_mode": "direct",
+            },
+            {
+                "name": "m2",
+                "server_url": srv2.url,
+                "username": "tester",
+                "access_token": "tok2",
+                "user_id": "user1",
+                "server_id": "srv",
+                "enabled": True,
+                "priority": 2,
+                "download_mode": "direct",
+            },
+        ])
+
+        # Case 1: m1 has both LKG (active_mirror) and higher hourly-profile measurement,
+        # while m2 has no historical measurement -> must NOT fall back to m1; falls back to mgmt.
+        state = mgr.load_state()
+        state["active_mirror"] = "m1"
+        state["last_slot"] = "2026-11-25T08:00:00"
+        state["measurements"] = [
+            {
+                "ts": "2026-11-24T10:15:00",
+                "mirror": "m1",
+                "mode": "direct",
+                "bytes": 32768,
+                "elapsed_s": 0.05,
+                "bps": 655360.0,
+                "ok": True,
+                "error": None,
+            }
+        ]
+        mgr.save_state(state)
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            sel_mgmt = mgr.select_mirror_for_run()
+        self.assertIsNone(sel_mgmt["mirror_name"])
+        self.assertEqual(sel_mgmt["config"]["server_url"], srv_mgmt.url)
+        self.assertTrue(mgr.is_quarantined("m1"))
+
+        # Case 2: clear quarantines, give m2 a lower hourly-profile measurement than m1.
+        # m1 still fails auth; m2 passes auth and fails probe -> falls back to m2, never m1.
+        mgr.clear_quarantine("m1")
+        mgr.clear_quarantine("m2")
+        state = mgr.load_state()
+        state["active_mirror"] = "m1"
+        state["measurements"].append({
+            "ts": "2026-11-24T10:20:00",
+            "mirror": "m2",
+            "mode": "direct",
+            "bytes": 32768,
+            "elapsed_s": 0.2,
+            "bps": 163840.0,
+            "ok": True,
+            "error": None,
+        })
+        mgr.save_state(state)
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            sel_m2 = mgr.select_mirror_for_run()
+        self.assertEqual(sel_m2["mirror_name"], "m2")
+        self.assertIsNotNone(sel_m2["warning"])
+
+    def test_select_mirror_same_slot_ignores_corrupt_bps(self):
+        emby_dl = self._emby()
+        now_dt = emby_dl.datetime.datetime(2026, 11, 25, 10, 5, 0)
+        cfg = self._base_config("http://127.0.0.1:9")
+        mgr = emby_dl.MirrorManager(cfg, now_fn=lambda: now_dt)
+        mgr.save_mirrors([
+            {
+                "name": "m1",
+                "server_url": "http://127.0.0.1:9",
+                "username": "tester",
+                "access_token": "tok1",
+                "enabled": True,
+                "priority": 1,
+                "download_mode": "direct",
+            }
+        ])
+        state = mgr.load_state()
+        state["last_slot"] = mgr.current_slot()
+        state["active_mirror"] = "m1"
+        state["measurements"] = [
+            {
+                "ts": "2026-11-25T10:01:00",
+                "mirror": "m1",
+                "mode": "direct",
+                "bps": "not-a-float",
+                "ok": True,
+            },
+            {
+                "ts": "2026-11-25T10:02:00",
+                "mirror": "m1",
+                "mode": "direct",
+                "bps": 2000.0,
+                "ok": True,
+            },
+        ]
+        mgr.save_state(state)
+        sel = mgr.select_mirror_for_run()
+        self.assertEqual(sel["mirror_name"], "m1")
+        self.assertEqual(sel["measured_bps"], 2000.0)
+
+    def test_probe_mirror_direct_rejects_bad_content_type_when_probe_stopped(self):
+        emby_dl = self._emby()
+        srv = self._new_server()
+        cfg = self._base_config(srv.url, probe_bytes=1024, probe_samples=1, probe_timeout_seconds=5)
+        mgr = emby_dl.MirrorManager(cfg)
+        mirror = {
+            "name": "m_html",
+            "server_url": srv.url,
+            "username": "tester",
+            "access_token": "tok1",
+            "user_id": "user1",
+            "server_id": "srv",
+            "enabled": True,
+            "priority": 1,
+            "download_mode": "direct",
+        }
+        orig_run_curl = emby_dl.DownloadEngine._run_curl
+
+        def fake_run_curl(self_engine, *args, **kwargs):
+            return {
+                "rc": -15,
+                "http": 200,
+                "size": 2048,
+                "content_type": "text/html; charset=utf-8",
+                "stderr": "",
+                "forced_complete": False,
+                "probe_stopped": True,
+                "active_elapsed_s": 0.1,
+            }
+
+        emby_dl.DownloadEngine._run_curl = fake_run_curl
+        try:
+            res = mgr.probe_mirror(mirror, "direct", "e11", persist_token=False)
+        finally:
+            emby_dl.DownloadEngine._run_curl = orig_run_curl
+
+        self.assertFalse(res["ok"])
+        self.assertIsNone(res["median_bps"])
+        self.assertIn("content-type", (res.get("error") or "").lower())
+
 
 class MirrorCliTests(unittest.TestCase):
     def setUp(self):
@@ -2636,6 +2809,137 @@ class MirrorCliTests(unittest.TestCase):
         self.assertNotIn(secret, res_fail_add.stderr)
         err_payload = self.last_json(res_fail_add.stdout)
         self.assertIn("--token", err_payload["error"])
+
+    def test_config_with_downloads_dir_reads_mirrors_from_config_dir(self):
+        dir_a = self.tempdir / "dirA"
+        dir_b = self.tempdir / "dirB"
+        fake_home = self.tempdir / "fake_home"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        (fake_home / ".config" / "emby_dl").mkdir(parents=True)
+
+        cfg_a = dir_a / "config.json"
+        cfg_a.write_text(self.config_path.read_text(encoding="utf-8"), encoding="utf-8")
+        mirrors_a = dir_a / "mirrors.json"
+        mirrors_a.write_text(
+            json.dumps({
+                "version": 1,
+                "mirrors": [
+                    {
+                        "name": "dirA-mirror",
+                        "server_url": self.mgmt_server.url,
+                        "username": "tester",
+                        "access_token": "tok-a",
+                        "enabled": True,
+                        "priority": 1,
+                        "download_mode": "direct",
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+        # Put a decoy mirrors.json in ~/.config/emby_dl/mirrors.json
+        decoy_mirrors = fake_home / ".config" / "emby_dl" / "mirrors.json"
+        decoy_mirrors.write_text(
+            json.dumps({
+                "version": 1,
+                "mirrors": [
+                    {
+                        "name": "wrong-home-mirror",
+                        "server_url": "http://127.0.0.1:9",
+                        "username": "tester",
+                        "access_token": "tok-wrong",
+                        "enabled": True,
+                        "priority": 1,
+                        "download_mode": "direct",
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+        env["XDG_CONFIG_HOME"] = str(fake_home / ".config")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(TOOL),
+                "--config",
+                str(cfg_a),
+                "--downloads-dir",
+                str(dir_b),
+                "mirror",
+                "list",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        data = self.last_json(proc.stdout)
+        self.assertEqual([m["name"] for m in data["mirrors"]], ["dirA-mirror"])
+
+    def test_mirror_status_sanitizes_switches_and_test_truncates_error_col(self):
+        srv1 = self._new_server()
+        secret = "switch-secret-xyz-987"
+        self.mirrors_path.write_text(
+            json.dumps({
+                "version": 1,
+                "mirrors": [
+                    {
+                        "name": "m1",
+                        "server_url": srv1.url,
+                        "username": "tester",
+                        "access_token": secret,
+                        "user_id": "user1",
+                        "server_id": "srv",
+                        "enabled": True,
+                        "priority": 1,
+                        "download_mode": "direct",
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+        self.state_path.write_text(
+            json.dumps({
+                "version": 1,
+                "active_mirror": "m1",
+                "switches": [
+                    {
+                        "ts": "2026-11-25T10:00:00",
+                        "slot": "2026-11-25T10:00:00",
+                        "from": None,
+                        "to": "m1",
+                        "reason": f"probe ok with token={secret}",
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        res_status_json = self.run_tool("mirror", "status", "--json")
+        self.assertEqual(res_status_json.returncode, 0, res_status_json.stderr)
+        self.assertNotIn(secret, res_status_json.stdout)
+        st = self.last_json(res_status_json.stdout)
+        self.assertIn("***hidden***", st["switches"][0]["reason"])
+
+        res_status_txt = self.run_tool("mirror", "status")
+        self.assertEqual(res_status_txt.returncode, 0, res_status_txt.stderr)
+        self.assertNotIn(secret, res_status_txt.stdout)
+
+        # Force probe failure with long error message to verify <= 18 char FAIL column formatting
+        srv1.state["http500"].add("e22")
+        res_test_txt = self.run_tool("mirror", "test")
+        self.assertEqual(res_test_txt.returncode, 0, res_test_txt.stderr + res_test_txt.stdout)
+        for line in res_test_txt.stdout.splitlines():
+            if "FAIL (" in line:
+                # Extract every FAIL (...) cell and verify length <= 18
+                for match in re.findall(r"FAIL \([^)]*\)", line):
+                    self.assertLessEqual(len(match), 18, f"Column overflow: {match!r}")
 
 
 class MirrorIntegrationTests(unittest.TestCase):
@@ -3611,6 +3915,28 @@ class MirrorFailoverTests(unittest.TestCase):
         self.assertFalse(mgr0.is_quarantined("m1"))
         self.assertTrue(part.exists(), ".part must be preserved when mirror_max_retries=0")
         self.assertTrue((hls_dir / "00000.ts").exists(), ".hls must be preserved when mirror_max_retries=0")
+
+    def test_download_invalid_inputs_fail_before_probing(self):
+        srv1 = self._new_server()
+        self.add_mirror("m1", srv1.url, token="tok-1", mode="direct", priority=1)
+
+        # Missing -f queue file
+        res_missing_f = self.run_tool("download", "-f", str(self.tempdir / "missing.txt"), "--json")
+        self.assertEqual(res_missing_f.returncode, 4, res_missing_f.stderr + res_missing_f.stdout)
+
+        # Invalid --source
+        res_bad_src = self.run_tool("download", "Alpha Show", "--source", "invalid", "--json")
+        self.assertEqual(res_bad_src.returncode, 4, res_bad_src.stderr + res_bad_src.stdout)
+
+        # Empty --mirror ""
+        res_empty_mirror = self.run_tool("download", "Alpha Show", "--mirror", "", "--json")
+        self.assertEqual(res_empty_mirror.returncode, 4, res_empty_mirror.stderr + res_empty_mirror.stdout)
+
+        # Zero probe/stream/playback requests occurred and mirror_state.json was not created
+        self.assertFalse(self.state_path.exists())
+        self.assertEqual(srv1.state["stream_requests"], [])
+        self.assertEqual(srv1.state["hls_requests"], [])
+        self.assertEqual(srv1.state["playback_info_requests"], [])
 
 
 if __name__ == "__main__":
