@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "mirrors": [
+    {
+      "name": "king1",
+      "server_url": "http://10.10.10.8:8096",
+      "username": "دخول الاستراحة 1",
+      "access_token": "",
+      "user_id": "f5d170effc9b40d4a6183b9288c1d055",
+      "server_id": "335a39030db14fc0919f6da76570e4db",
+      "enabled": true,
+      "priority": 1,
+      "download_mode": ""
+    },
+    {
+      "name": "king2",
+      "server_url": "http://10.10.10.9:8096",
+      "username": "دخول الاستراحة 2",
+      "access_token": "",
+      "user_id": "f5d170effc9b40d4a6183b9288c1d055",
+      "server_id": "335a39030db14fc0919f6da76570e4db",
+      "enabled": true,
+      "priority": 2,
+      "download_mode": ""
+    },
+    {
+      "name": "king3",
+      "server_url": "http://10.10.10.10:8096",
+      "username": "دخول الاستراحة 3",
+      "access_token": "",
+      "user_id": "f5d170effc9b40d4a6183b9288c1d055",
+      "server_id": "335a39030db14fc0919f6da76570e4db",
+      "enabled": true,
+      "priority": 3,
+      "download_mode": ""
+    }
+  ]
+}

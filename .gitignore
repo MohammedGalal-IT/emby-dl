@@ -21,6 +21,8 @@ env/
 .config.local.json
 .config.local.backup
 /config.json
+mirrors.json
+mirror_state.json
 downloads/
 *.part
 .emby_dl_headers

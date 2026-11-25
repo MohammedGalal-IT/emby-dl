@@ -1687,7 +1687,7 @@ class MirrorManagerUnitTests(unittest.TestCase):
         self.assertEqual(emby_dl.MIRROR_STATE_FILENAME, "mirror_state.json")
         self.assertEqual(emby_dl.DEFAULT_CONFIG["mirror_selection"], {
             "enabled": False,
-            "default_mirror": "",
+            "default_mirror": "king1",
             "interval_hours": 2,
             "switch_threshold_percent": 20,
             "quarantine_minutes": 30,
@@ -1698,7 +1698,14 @@ class MirrorManagerUnitTests(unittest.TestCase):
             "probe_timeout_seconds": 60,
             "probe_item_id": "",
         })
+        self.assertEqual(
+            [m["name"] for m in emby_dl.DEFAULT_MIRRORS],
+            ["king1", "king2", "king3"],
+        )
+        for m in emby_dl.DEFAULT_MIRRORS:
+            self.assertEqual(m["access_token"], "")
         cfg = self._base_config(enabled=True)
+        cfg["server_url"] = "http://127.0.0.1:9999"
         mgr = emby_dl.MirrorManager(cfg)
         self.assertFalse(mgr.has_mirrors())
         self.assertEqual(mgr.list_mirrors(), [])
@@ -1706,6 +1713,58 @@ class MirrorManagerUnitTests(unittest.TestCase):
         copied = emby_dl.overlay_mirror_config(cfg, None)
         self.assertIsNot(copied, cfg)
         self.assertEqual(copied["server_url"], cfg["server_url"])
+
+    def test_fresh_option_a_defaults_and_example_templates(self):
+        emby_dl = self._emby()
+        root = Path(__file__).resolve().parent.parent
+        cfg_ex = json.loads((root / "config.example.json").read_text(encoding="utf-8"))
+        mir_ex = json.loads((root / "mirrors.example.json").read_text(encoding="utf-8"))
+
+        # Example templates must match DEFAULT_CONFIG / DEFAULT_MIRRORS with zero secrets or personal paths
+        self.assertEqual(cfg_ex["access_token"], "")
+        self.assertEqual(cfg_ex["downloads_path"], "./downloads")
+        self.assertEqual(cfg_ex["notifications"]["telegram_bot_token"], "")
+        self.assertEqual(cfg_ex["notifications"]["telegram_chat_id"], "")
+        self.assertEqual(cfg_ex["notifications"]["webhook_url"], "")
+        self.assertEqual(cfg_ex["download_settings"], emby_dl.DEFAULT_CONFIG["download_settings"])
+        self.assertEqual(cfg_ex["mirror_selection"], emby_dl.DEFAULT_CONFIG["mirror_selection"])
+        self.assertEqual(mir_ex["mirrors"], emby_dl.DEFAULT_MIRRORS)
+
+        # Fresh load_config with nonexistent path + default server gets king1 + DEFAULT_MIRRORS
+        fresh_dir = self.tempdir / "fresh_home"
+        fresh_dir.mkdir()
+        fresh_cfg_path = fresh_dir / "config.json"
+        fresh_dl = fresh_dir / "dl"
+        proc_init = subprocess.run(
+            [
+                sys.executable, str(TOOL),
+                "--config", str(fresh_cfg_path),
+                "--downloads-dir", str(fresh_dl),
+                "init", "--json",
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc_init.returncode, 0, proc_init.stderr + proc_init.stdout)
+        saved_cfg = json.loads(fresh_cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_cfg["mirror_selection"]["default_mirror"], "king1")
+        mirrors_file = fresh_dir / "mirrors.json"
+        self.assertTrue(mirrors_file.exists())
+        self.assertEqual(os.stat(mirrors_file).st_mode & 0o777, 0o600)
+        saved_mirrors = json.loads(mirrors_file.read_text(encoding="utf-8"))
+        self.assertEqual([m["name"] for m in saved_mirrors["mirrors"]], ["king1", "king2", "king3"])
+        for m in saved_mirrors["mirrors"]:
+            self.assertEqual(m["access_token"], "")
+
+        # Custom server_url in config.json without explicit default_mirror must NOT inherit king1
+        custom_cfg_path = self.tempdir / "custom_srv.json"
+        custom_cfg_path.write_text(
+            json.dumps({"server_url": "http://127.0.0.1:9999", "username": "u"}),
+            encoding="utf-8",
+        )
+        loaded_custom = emby_dl.load_config(str(custom_cfg_path))
+        self.assertEqual(loaded_custom["mirror_selection"]["default_mirror"], "")
+        mgr_custom = emby_dl.MirrorManager(loaded_custom)
+        self.assertFalse(mgr_custom.has_mirrors())
 
     def test_slot_floor_alignment_and_env_clock(self):
         import datetime
@@ -1815,7 +1874,7 @@ class MirrorManagerUnitTests(unittest.TestCase):
 
     def test_default_mirror_precedence_and_invalid_fallback(self):
         emby_dl = self._emby()
-        self.assertEqual(emby_dl.DEFAULT_CONFIG["mirror_selection"]["default_mirror"], "")
+        self.assertEqual(emby_dl.DEFAULT_CONFIG["mirror_selection"]["default_mirror"], "king1")
 
         cfg = self._base_config(enabled=False, default_mirror="m1")
         mgr = emby_dl.MirrorManager(cfg)

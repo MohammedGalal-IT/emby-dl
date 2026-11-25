@@ -127,7 +127,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "mirror_selection": {
         "enabled": False,
-        "default_mirror": "",
+        "default_mirror": "king1",
         "interval_hours": 2,
         "switch_threshold_percent": 20,
         "quarantine_minutes": 30,
@@ -139,6 +139,42 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "probe_item_id": "",
     },
 }
+
+DEFAULT_MIRRORS: List[Dict[str, Any]] = [
+    {
+        "name": "king1",
+        "server_url": "http://10.10.10.8:8096",
+        "username": "دخول الاستراحة 1",
+        "access_token": "",
+        "user_id": "f5d170effc9b40d4a6183b9288c1d055",
+        "server_id": "335a39030db14fc0919f6da76570e4db",
+        "enabled": True,
+        "priority": 1,
+        "download_mode": "",
+    },
+    {
+        "name": "king2",
+        "server_url": "http://10.10.10.9:8096",
+        "username": "دخول الاستراحة 2",
+        "access_token": "",
+        "user_id": "f5d170effc9b40d4a6183b9288c1d055",
+        "server_id": "335a39030db14fc0919f6da76570e4db",
+        "enabled": True,
+        "priority": 2,
+        "download_mode": "",
+    },
+    {
+        "name": "king3",
+        "server_url": "http://10.10.10.10:8096",
+        "username": "دخول الاستراحة 3",
+        "access_token": "",
+        "user_id": "f5d170effc9b40d4a6183b9288c1d055",
+        "server_id": "335a39030db14fc0919f6da76570e4db",
+        "enabled": True,
+        "priority": 3,
+        "download_mode": "",
+    },
+]
 
 LOCAL_STATE_NAME = ".emby_dl_state.json"
 LOCK_NAME = ".emby_dl.lock"
@@ -237,6 +273,10 @@ def apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
         if value:
             config[key] = value
             applied.append(env_name)
+    if "EMBY_URL" in applied:
+        ms = config.get("mirror_selection")
+        if isinstance(ms, dict) and not config.get("_explicit_default_mirror"):
+            ms["default_mirror"] = ""
     config["_env_applied"] = applied
     return config
 
@@ -258,12 +298,25 @@ def load_config(config_arg: Optional[str] = None) -> Dict[str, Any]:
 
     if config_path.endswith(".emby_config"):
         config = load_bash_config(config_path)
+        if str(config.get("server_url") or "").strip().rstrip("/") != DEFAULT_CONFIG["server_url"].strip().rstrip("/"):
+            config.setdefault("mirror_selection", {})["default_mirror"] = ""
         return apply_env_overrides(config)
 
     try:
         with open(config_path, "r", encoding="utf-8") as handle:
             raw = json.load(handle)
         config = _deep_merge(DEFAULT_CONFIG, raw)
+        raw_ms = raw.get("mirror_selection") if isinstance(raw, dict) else None
+        explicit_dm = isinstance(raw_ms, dict) and ("default_mirror" in raw_ms)
+        config["_explicit_default_mirror"] = explicit_dm
+        if (
+            not explicit_dm
+            and isinstance(raw, dict)
+            and raw.get("server_url")
+            and str(raw["server_url"]).strip().rstrip("/")
+            != DEFAULT_CONFIG["server_url"].strip().rstrip("/")
+        ):
+            config.setdefault("mirror_selection", {})["default_mirror"] = ""
         config["_config_dir"] = os.path.dirname(config_path)
         config["_config_path"] = config_path
         return apply_env_overrides(config)
@@ -2716,8 +2769,18 @@ class MirrorManager:
     def has_mirrors(self) -> bool:
         return bool(self.list_mirrors())
 
+    def _uses_default_mirrors(self) -> bool:
+        if os.path.exists(self.registry_path):
+            return False
+        srv = str(self.config.get("server_url") or "").strip().rstrip("/")
+        def_srv = DEFAULT_CONFIG["server_url"].strip().rstrip("/")
+        def_mirror = str(self.settings.get("default_mirror") or "").strip()
+        return srv == def_srv and def_mirror == "king1"
+
     def list_mirrors(self) -> List[Dict[str, Any]]:
         if not os.path.exists(self.registry_path):
+            if self._uses_default_mirrors():
+                return [self._normalize_mirror_entry(m) for m in DEFAULT_MIRRORS]
             return []
         try:
             with open(self.registry_path, "r", encoding="utf-8") as handle:
@@ -3231,9 +3294,11 @@ class MirrorManager:
             except Exception:
                 pass
 
-        if persist and mirror.get("name") and os.path.exists(self.registry_path):
+        if persist and mirror.get("name") and (
+            os.path.exists(self.registry_path) or self._uses_default_mirrors()
+        ):
             mirrors = self.list_mirrors()
-            changed = False
+            changed = not os.path.exists(self.registry_path)
             for entry in mirrors:
                 if entry.get("name") == mirror.get("name"):
                     for field in ("access_token", "user_id", "server_id"):
@@ -7947,8 +8012,21 @@ def cmd_init(args: argparse.Namespace, config: Dict[str, Any],
     new_config["access_token"] = token
     new_config["username"] = username
     new_config["downloads_path"] = downloads_path
+    is_default_lan = (
+        server_url.strip().rstrip("/") == DEFAULT_CONFIG["server_url"].strip().rstrip("/")
+    )
+    if not is_default_lan:
+        new_config.setdefault("mirror_selection", {})["default_mirror"] = ""
 
     saved = save_config(new_config, path=config_path)
+    if is_default_lan:
+        mirrors_target = os.path.join(os.path.dirname(os.path.abspath(saved)), MIRRORS_FILENAME)
+        if not os.path.exists(mirrors_target):
+            atomic_write_json(
+                mirrors_target,
+                {"version": 1, "mirrors": copy.deepcopy(DEFAULT_MIRRORS)},
+                mode=0o600,
+            )
 
     result = {
         "status": "ok",
