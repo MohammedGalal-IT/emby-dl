@@ -56,6 +56,7 @@ import re
 import shutil
 import shlex
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -66,7 +67,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 try:
     import fcntl
@@ -124,12 +125,26 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "notify_on_failure": True,
         "stall_alert_seconds": 300,
     },
+    "mirror_selection": {
+        "enabled": False,
+        "interval_hours": 2,
+        "switch_threshold_percent": 20,
+        "quarantine_minutes": 30,
+        "mirror_max_retries": 2,
+        "history_days": 30,
+        "probe_bytes": 4 * 1024 * 1024,
+        "probe_samples": 3,
+        "probe_timeout_seconds": 60,
+        "probe_item_id": "",
+    },
 }
 
 LOCAL_STATE_NAME = ".emby_dl_state.json"
 LOCK_NAME = ".emby_dl.lock"
 CAPS_NAME = ".emby_dl_caps.json"
 CURL_PID_NAME = ".emby_dl_curl.json"
+MIRRORS_FILENAME = "mirrors.json"
+MIRROR_STATE_FILENAME = "mirror_state.json"
 
 
 def get_user_config_path() -> str:
@@ -2525,6 +2540,380 @@ def build_plan(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
             "source_changed": sum(1 for item in items if item.get("source_changed")),
         },
     }
+
+
+# =============================================================================
+# MIRROR SELECTION
+# =============================================================================
+
+def _normalize_mirror_mode(mode: Optional[str], default: str = "hls") -> str:
+    value = str(mode or "").strip().lower()
+    if not value:
+        return default
+    if value == "http":
+        return "direct"
+    if value in ("hls", "direct"):
+        return value
+    return default
+
+
+def _parse_mirror_iso_dt(value: Any) -> Optional[datetime.datetime]:
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt
+
+
+def mask_mirror_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of a mirror entry with access_token masked if truthy."""
+    masked = copy.deepcopy(entry)
+    if masked.get("access_token"):
+        masked["access_token"] = "***hidden***"
+    return masked
+
+
+def overlay_mirror_config(base_config: Dict[str, Any],
+                          mirror: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Return a deep copy of base_config with mirror connection details overlaid."""
+    overlaid = copy.deepcopy(base_config)
+    if not mirror:
+        return overlaid
+    for key in ("server_url", "username", "access_token", "user_id", "server_id"):
+        overlaid[key] = str(mirror.get(key) or "")
+    dl_settings = overlaid.setdefault(
+        "download_settings", copy.deepcopy(DEFAULT_CONFIG["download_settings"])
+    )
+    base_mode = dl_settings.get("download_mode", "hls")
+    mirror_mode = mirror.get("download_mode")
+    if mirror_mode:
+        dl_settings["download_mode"] = _normalize_mirror_mode(
+            str(mirror_mode), default=base_mode
+        )
+    else:
+        dl_settings["download_mode"] = base_mode
+    return overlaid
+
+
+class MirrorManager:
+    """Opt-in multi-mirror registry, runtime state, slot clock, and selection logic."""
+
+    def __init__(self, config: Dict[str, Any],
+                 now_fn: Optional[Callable[[], datetime.datetime]] = None):
+        self.config = config
+        raw_ms = config.get("mirror_selection")
+        self.settings = _deep_merge(
+            DEFAULT_CONFIG["mirror_selection"],
+            raw_ms if isinstance(raw_ms, dict) else {},
+        )
+        config_dir = config.get("_config_dir") or os.path.dirname(get_user_config_path())
+        self.registry_path = os.path.join(os.path.abspath(config_dir), MIRRORS_FILENAME)
+        self.downloads_path = get_downloads_path(config)
+        self.state_path = os.path.join(self.downloads_path, MIRROR_STATE_FILENAME)
+        self.now_fn = now_fn or self._default_now
+
+    @staticmethod
+    def _default_now() -> datetime.datetime:
+        env_now = os.environ.get("EMBY_MIRROR_NOW", "").strip()
+        if env_now:
+            parsed = _parse_mirror_iso_dt(env_now)
+            if parsed is None:
+                raise ConfigError(f"Invalid EMBY_MIRROR_NOW timestamp: {env_now!r}")
+            return parsed
+        return datetime.datetime.now()
+
+    @staticmethod
+    def _normalize_mirror_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+        priority_raw = entry.get("priority", 100)
+        try:
+            priority = int(100 if priority_raw is None else priority_raw)
+        except (TypeError, ValueError):
+            priority = 100
+        return {
+            "name": str(entry.get("name") or "").strip(),
+            "server_url": str(entry.get("server_url") or "").strip().rstrip("/"),
+            "username": str(entry.get("username") or "").strip(),
+            "access_token": str(entry.get("access_token") or ""),
+            "user_id": str(entry.get("user_id") or ""),
+            "server_id": str(entry.get("server_id") or ""),
+            "enabled": bool(entry.get("enabled", True)),
+            "priority": priority,
+            "download_mode": _normalize_mirror_mode(
+                entry.get("download_mode"), default="hls"
+            ),
+        }
+
+    def _default_state(self) -> Dict[str, Any]:
+        return {
+            "version": 1,
+            "interval_hours": int(self.settings.get("interval_hours", 2)),
+            "switch_threshold_percent": int(
+                self.settings.get("switch_threshold_percent", 20)
+            ),
+            "quarantine_minutes": int(self.settings.get("quarantine_minutes", 30)),
+            "mirror_max_retries": int(self.settings.get("mirror_max_retries", 2)),
+            "history_days": int(self.settings.get("history_days", 30)),
+            "probe": {
+                "bytes": int(self.settings.get("probe_bytes", 4 * 1024 * 1024)),
+                "samples": int(self.settings.get("probe_samples", 3)),
+                "timeout_seconds": int(
+                    self.settings.get("probe_timeout_seconds", 60)
+                ),
+                "item_id": str(self.settings.get("probe_item_id") or ""),
+            },
+            "pinned": None,
+            "last_slot": None,
+            "active_mirror": None,
+            "measurements": [],
+            "switches": [],
+            "quarantine": {},
+        }
+
+    def _normalize_state(self, raw: Any) -> Dict[str, Any]:
+        state = self._default_state()
+        if not isinstance(raw, dict):
+            return state
+        for key in ("pinned", "last_slot", "active_mirror"):
+            if key in raw:
+                val = raw.get(key)
+                state[key] = str(val) if val else None
+        if isinstance(raw.get("measurements"), list):
+            state["measurements"] = [
+                m for m in raw["measurements"] if isinstance(m, dict)
+            ]
+        if isinstance(raw.get("switches"), list):
+            state["switches"] = [
+                s for s in raw["switches"] if isinstance(s, dict)
+            ]
+        if isinstance(raw.get("quarantine"), dict):
+            state["quarantine"] = dict(raw["quarantine"])
+        return state
+
+    def has_mirrors(self) -> bool:
+        return bool(self.list_mirrors())
+
+    def list_mirrors(self) -> List[Dict[str, Any]]:
+        if not os.path.exists(self.registry_path):
+            return []
+        try:
+            with open(self.registry_path, "r", encoding="utf-8") as handle:
+                raw = json.load(handle)
+        except (json.JSONDecodeError, OSError) as exc:
+            raise ConfigError(
+                f"Error loading mirror registry from {self.registry_path}: {exc}"
+            )
+        if isinstance(raw, dict):
+            entries = raw.get("mirrors", [])
+        elif isinstance(raw, list):
+            entries = raw
+        else:
+            entries = []
+        if not isinstance(entries, list):
+            return []
+        return [
+            self._normalize_mirror_entry(item)
+            for item in entries
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        ]
+
+    def get_mirror(self, name: str) -> Optional[Dict[str, Any]]:
+        for mirror in self.list_mirrors():
+            if mirror.get("name") == name:
+                return mirror
+        return None
+
+    def save_mirrors(self, mirrors: List[Dict[str, Any]]) -> None:
+        normalized = [
+            self._normalize_mirror_entry(m)
+            for m in mirrors
+            if isinstance(m, dict)
+        ]
+        payload = {"version": 1, "mirrors": normalized}
+        atomic_write_json(self.registry_path, payload, mode=0o600)
+
+    def load_state(self) -> Dict[str, Any]:
+        if not os.path.exists(self.state_path):
+            return self._default_state()
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as handle:
+                raw = json.load(handle)
+        except (json.JSONDecodeError, OSError):
+            return self._default_state()
+        return self._normalize_state(raw)
+
+    def save_state(self, state: Dict[str, Any]) -> None:
+        normalized = self._normalize_state(state)
+        atomic_write_json(self.state_path, normalized, mode=0o600)
+
+    def current_slot(self, now: Optional[datetime.datetime] = None) -> str:
+        dt = now if now is not None else self.now_fn()
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+        interval = max(1, int(self.settings.get("interval_hours", 2) or 2))
+        floored_hour = (dt.hour // interval) * interval
+        slot_dt = dt.replace(hour=floored_hour, minute=0, second=0, microsecond=0)
+        return slot_dt.isoformat(timespec="seconds")
+
+    def is_quarantined(self, name: str,
+                       state: Optional[Dict[str, Any]] = None) -> bool:
+        st = state if state is not None else self.load_state()
+        entry = (st.get("quarantine") or {}).get(name)
+        if not entry:
+            return False
+        if isinstance(entry, dict):
+            until_raw = entry.get("until") or entry.get("expires_at")
+        elif isinstance(entry, str):
+            until_raw = entry
+        else:
+            return False
+        until_dt = _parse_mirror_iso_dt(until_raw)
+        if until_dt is None:
+            return False
+        now_dt = self.now_fn()
+        if now_dt.tzinfo is not None:
+            now_dt = now_dt.astimezone().replace(tzinfo=None)
+        return now_dt < until_dt
+
+    def quarantine_mirror(self, name: str, reason: str = "") -> None:
+        state = self.load_state()
+        now_dt = self.now_fn()
+        if now_dt.tzinfo is not None:
+            now_dt = now_dt.astimezone().replace(tzinfo=None)
+        minutes = int(self.settings.get("quarantine_minutes", 30))
+        until_dt = now_dt + datetime.timedelta(minutes=max(0, minutes))
+        state.setdefault("quarantine", {})[name] = {
+            "until": until_dt.isoformat(timespec="seconds"),
+            "reason": reason,
+            "quarantined_at": now_dt.isoformat(timespec="seconds"),
+        }
+        self.save_state(state)
+
+    def clear_quarantine(self, name: str) -> None:
+        state = self.load_state()
+        quarantine = state.get("quarantine")
+        if isinstance(quarantine, dict) and name in quarantine:
+            quarantine.pop(name, None)
+            self.save_state(state)
+
+    def hourly_profile(
+        self, state: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Dict[str, Dict[int, float]]]:
+        st = state if state is not None else self.load_state()
+        buckets: Dict[str, Dict[str, Dict[int, List[float]]]] = {}
+        for item in st.get("measurements", []):
+            if not isinstance(item, dict) or item.get("ok") is not True:
+                continue
+            mirror = item.get("mirror")
+            bps = item.get("bps")
+            dt = _parse_mirror_iso_dt(item.get("ts"))
+            if not mirror or bps is None or dt is None:
+                continue
+            try:
+                bps_val = float(bps)
+            except (TypeError, ValueError):
+                continue
+            mode = _normalize_mirror_mode(item.get("mode"), default="hls")
+            hour = int(dt.hour)
+            buckets.setdefault(str(mirror), {}).setdefault(mode, {}).setdefault(
+                hour, []
+            ).append(bps_val)
+        profile: Dict[str, Dict[str, Dict[int, float]]] = {}
+        for mirror, modes in buckets.items():
+            profile[mirror] = {}
+            for mode, hours in modes.items():
+                profile[mirror][mode] = {
+                    hour: float(statistics.median(values))
+                    for hour, values in sorted(hours.items())
+                    if values
+                }
+        return profile
+
+    def prune_history(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        history_days = int(self.settings.get("history_days", 30))
+        now_dt = self.now_fn()
+        if now_dt.tzinfo is not None:
+            now_dt = now_dt.astimezone().replace(tzinfo=None)
+        cutoff = now_dt - datetime.timedelta(days=history_days)
+        for field in ("measurements", "switches"):
+            kept = []
+            for entry in state.get(field, []):
+                if not isinstance(entry, dict):
+                    continue
+                dt = _parse_mirror_iso_dt(entry.get("ts"))
+                if dt is not None and dt >= cutoff:
+                    kept.append(entry)
+            state[field] = kept
+        return state
+
+    def resolve_selection_override(
+        self,
+        mirror_arg: Optional[str] = None,
+        no_mirror_switch: bool = False,
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        if mirror_arg:
+            mirror = self.get_mirror(mirror_arg)
+            if mirror is None:
+                raise UsageError(f"Unknown mirror: {mirror_arg!r}")
+            return ("cli_mirror", mirror)
+        if no_mirror_switch:
+            return ("cli_no_switch", None)
+        if not self.has_mirrors():
+            return ("disabled", None)
+        state = self.load_state()
+        pinned_name = state.get("pinned")
+        if pinned_name:
+            pinned_mirror = self.get_mirror(pinned_name)
+            if pinned_mirror is not None and pinned_mirror.get("enabled", True):
+                return ("pinned", pinned_mirror)
+        if not bool(self.settings.get("enabled", False)):
+            return ("disabled", None)
+        return ("auto", None)
+
+    def choose_winner_for_slot(
+        self,
+        medians_by_mirror: Dict[str, float],
+        state: Dict[str, Any],
+    ) -> Tuple[Optional[str], bool, Optional[str]]:
+        if not medians_by_mirror:
+            return (None, False, None)
+        mirrors_by_name = {m["name"]: m for m in self.list_mirrors()}
+        ranked = sorted(
+            medians_by_mirror.items(),
+            key=lambda kv: (
+                -float(kv[1]),
+                int((mirrors_by_name.get(kv[0]) or {}).get("priority", 100)),
+                kv[0],
+            ),
+        )
+        best_name, best_bps_raw = ranked[0]
+        best_bps = float(best_bps_raw)
+        active = state.get("active_mirror")
+
+        if not active:
+            return (best_name, True, "cold_start")
+        if active not in medians_by_mirror:
+            return (best_name, best_name != active, "active_unavailable")
+        if best_name == active:
+            return (active, False, None)
+
+        active_bps = float(medians_by_mirror[active])
+        threshold_pct = float(self.settings.get("switch_threshold_percent", 20))
+        if active_bps <= 0:
+            return (best_name, True, f"{best_name} faster than {active}")
+        required_bps = active_bps * (1.0 + threshold_pct / 100.0)
+        if best_bps >= required_bps - 1e-9:
+            gain_pct = ((best_bps - active_bps) / active_bps) * 100.0
+            return (best_name, True, f"+{gain_pct:.1f}% >= {threshold_pct:.0f}% threshold")
+        return (active, False, "below_threshold")
 
 
 # =============================================================================

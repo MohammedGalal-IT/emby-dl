@@ -1520,5 +1520,257 @@ class EmbyToolTest(unittest.TestCase):
         self.assertEqual(items[0]["spec"], ["all"])
 
 
+class MirrorManagerUnitTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = Path(tempfile.mkdtemp(prefix="emby_dl_mirror_unit_"))
+        self.config_dir = self.tempdir / "cfg"
+        self.downloads_dir = self.tempdir / "dl"
+        self.config_dir.mkdir()
+        self.downloads_dir.mkdir()
+
+    def tearDown(self):
+        shutil.rmtree(self.tempdir, ignore_errors=True)
+
+    @staticmethod
+    def _emby():
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import emby_dl
+        return emby_dl
+
+    def _base_config(self, enabled: bool = True, **overrides) -> dict:
+        emby_dl = self._emby()
+        cfg = json.loads(json.dumps(emby_dl.DEFAULT_CONFIG))
+        cfg["_config_dir"] = str(self.config_dir)
+        cfg["downloads_path"] = str(self.downloads_dir)
+        cfg["mirror_selection"]["enabled"] = enabled
+        cfg["mirror_selection"].update(overrides)
+        return cfg
+
+    def test_backward_compat_without_mirrors_file(self):
+        emby_dl = self._emby()
+        self.assertEqual(emby_dl.MIRRORS_FILENAME, "mirrors.json")
+        self.assertEqual(emby_dl.MIRROR_STATE_FILENAME, "mirror_state.json")
+        self.assertEqual(emby_dl.DEFAULT_CONFIG["mirror_selection"], {
+            "enabled": False,
+            "interval_hours": 2,
+            "switch_threshold_percent": 20,
+            "quarantine_minutes": 30,
+            "mirror_max_retries": 2,
+            "history_days": 30,
+            "probe_bytes": 4 * 1024 * 1024,
+            "probe_samples": 3,
+            "probe_timeout_seconds": 60,
+            "probe_item_id": "",
+        })
+        cfg = self._base_config(enabled=True)
+        mgr = emby_dl.MirrorManager(cfg)
+        self.assertFalse(mgr.has_mirrors())
+        self.assertEqual(mgr.list_mirrors(), [])
+        self.assertEqual(mgr.resolve_selection_override(), ("disabled", None))
+        copied = emby_dl.overlay_mirror_config(cfg, None)
+        self.assertIsNot(copied, cfg)
+        self.assertEqual(copied["server_url"], cfg["server_url"])
+
+    def test_slot_floor_alignment_and_env_clock(self):
+        import datetime
+        emby_dl = self._emby()
+        cfg = self._base_config(enabled=True, interval_hours=2)
+        clock = datetime.datetime(2026, 11, 25, 15, 47, 12)
+        mgr = emby_dl.MirrorManager(cfg, now_fn=lambda: clock)
+        self.assertEqual(mgr.current_slot(), "2026-11-25T14:00:00")
+        self.assertEqual(
+            mgr.current_slot(datetime.datetime(2026, 11, 25, 0, 5, 0)),
+            "2026-11-25T00:00:00",
+        )
+
+        old_env = os.environ.get("EMBY_MIRROR_NOW")
+        try:
+            os.environ["EMBY_MIRROR_NOW"] = "2026-11-25T15:47:12"
+            env_mgr = emby_dl.MirrorManager(cfg)
+            self.assertEqual(env_mgr.current_slot(), "2026-11-25T14:00:00")
+        finally:
+            if old_env is None:
+                os.environ.pop("EMBY_MIRROR_NOW", None)
+            else:
+                os.environ["EMBY_MIRROR_NOW"] = old_env
+
+    def test_selection_precedence_rules(self):
+        emby_dl = self._emby()
+        mirrors = [
+            {
+                "name": "m1",
+                "server_url": "http://10.10.10.8:8096",
+                "username": "u1",
+                "access_token": "tok1",
+                "user_id": "uid1",
+                "server_id": "sid1",
+                "enabled": True,
+                "priority": 1,
+                "download_mode": "hls",
+            },
+            {
+                "name": "m2",
+                "server_url": "http://10.10.10.9:8096",
+                "username": "u2",
+                "access_token": "tok2",
+                "user_id": "uid2",
+                "server_id": "sid2",
+                "enabled": True,
+                "priority": 2,
+                "download_mode": "http",
+            },
+        ]
+
+        cfg_disabled = self._base_config(enabled=False)
+        mgr_disabled = emby_dl.MirrorManager(cfg_disabled)
+        mgr_disabled.save_mirrors(mirrors)
+
+        # Normalize http -> direct on save, mask token on helper
+        saved_m2 = mgr_disabled.get_mirror("m2")
+        self.assertIsNotNone(saved_m2)
+        self.assertEqual(saved_m2["download_mode"], "direct")
+        masked = emby_dl.mask_mirror_entry(saved_m2)
+        self.assertEqual(masked["access_token"], "***hidden***")
+        self.assertEqual(saved_m2["access_token"], "tok2")
+
+        overlaid = emby_dl.overlay_mirror_config(cfg_disabled, saved_m2)
+        self.assertEqual(overlaid["server_url"], "http://10.10.10.9:8096")
+        self.assertEqual(overlaid["access_token"], "tok2")
+        self.assertEqual(overlaid["download_settings"]["download_mode"], "direct")
+        self.assertEqual(cfg_disabled["download_settings"]["download_mode"], "hls")
+
+        # enabled=False with no pin or CLI overrides -> disabled
+        self.assertEqual(mgr_disabled.resolve_selection_override(), ("disabled", None))
+
+        # pinned="m1" beats enabled=False
+        state = mgr_disabled.load_state()
+        state["pinned"] = "m1"
+        mgr_disabled.save_state(state)
+        mode, chosen = mgr_disabled.resolve_selection_override()
+        self.assertEqual(mode, "pinned")
+        self.assertEqual(chosen["name"], "m1")
+
+        # --no-mirror-switch beats pinned="m1"
+        self.assertEqual(
+            mgr_disabled.resolve_selection_override(no_mirror_switch=True),
+            ("cli_no_switch", None),
+        )
+
+        # --mirror m2 beats pinned="m1", --no-mirror-switch, and enabled=False
+        mode, chosen = mgr_disabled.resolve_selection_override(
+            mirror_arg="m2", no_mirror_switch=True
+        )
+        self.assertEqual(mode, "cli_mirror")
+        self.assertEqual(chosen["name"], "m2")
+
+        # unknown --mirror raises UsageError
+        with self.assertRaises(emby_dl.UsageError):
+            mgr_disabled.resolve_selection_override(mirror_arg="nope")
+
+        # enabled=True with no pin -> auto
+        state["pinned"] = None
+        mgr_disabled.save_state(state)
+        mgr_enabled = emby_dl.MirrorManager(self._base_config(enabled=True))
+        self.assertEqual(mgr_enabled.resolve_selection_override(), ("auto", None))
+
+    def test_hysteresis_and_cold_start(self):
+        emby_dl = self._emby()
+        cfg = self._base_config(enabled=True, switch_threshold_percent=20)
+        mgr = emby_dl.MirrorManager(cfg)
+        mgr.save_mirrors([
+            {"name": "m1", "server_url": "http://a", "priority": 2},
+            {"name": "m2", "server_url": "http://b", "priority": 1},
+        ])
+
+        state = mgr.load_state()
+        state["active_mirror"] = "m1"
+
+        # 1.15x (< 20% threshold) keeps m1
+        winner, switched, _ = mgr.choose_winner_for_slot(
+            {"m1": 1000.0, "m2": 1150.0}, state
+        )
+        self.assertEqual(winner, "m1")
+        self.assertFalse(switched)
+
+        # 1.25x (>= 20% threshold) switches to m2
+        winner, switched, _ = mgr.choose_winner_for_slot(
+            {"m1": 1000.0, "m2": 1250.0}, state
+        )
+        self.assertEqual(winner, "m2")
+        self.assertTrue(switched)
+
+        # Cold start (active_mirror is None): picks fastest without threshold,
+        # and tie-breaks by priority (m2 priority 1 < m1 priority 2)
+        state["active_mirror"] = None
+        winner, switched, _ = mgr.choose_winner_for_slot(
+            {"m1": 1000.0, "m2": 1050.0}, state
+        )
+        self.assertEqual(winner, "m2")
+        self.assertTrue(switched)
+
+        winner, _, _ = mgr.choose_winner_for_slot(
+            {"m1": 1000.0, "m2": 1000.0}, state
+        )
+        self.assertEqual(winner, "m2")
+
+    def test_quarantine_expiry_and_history_pruning(self):
+        import datetime
+        emby_dl = self._emby()
+        now_box = [datetime.datetime(2026, 11, 25, 12, 0, 0)]
+        cfg = self._base_config(enabled=True, quarantine_minutes=30, history_days=30)
+        mgr = emby_dl.MirrorManager(cfg, now_fn=lambda: now_box[0])
+
+        mgr.quarantine_mirror("m1", reason="timeout")
+        self.assertTrue(mgr.is_quarantined("m1"))
+
+        now_box[0] = datetime.datetime(2026, 11, 25, 12, 29, 0)
+        self.assertTrue(mgr.is_quarantined("m1"))
+
+        now_box[0] = datetime.datetime(2026, 11, 25, 12, 31, 0)
+        self.assertFalse(mgr.is_quarantined("m1"))
+
+        now_box[0] = datetime.datetime(2026, 11, 25, 12, 0, 0)
+        mgr.quarantine_mirror("m2", reason="http500")
+        self.assertTrue(mgr.is_quarantined("m2"))
+        mgr.clear_quarantine("m2")
+        self.assertFalse(mgr.is_quarantined("m2"))
+
+        state = mgr.load_state()
+        state["measurements"] = [
+            {"ts": "2026-10-01T10:00:00", "mirror": "m1", "mode": "hls",
+             "bytes": 100, "elapsed_s": 1.0, "bps": 100.0, "ok": True, "error": None},
+            {"ts": "2026-11-24T10:15:00", "mirror": "m1", "mode": "hls",
+             "bytes": 100, "elapsed_s": 1.0, "bps": 100.0, "ok": True, "error": None},
+            {"ts": "2026-11-24T10:30:00", "mirror": "m1", "mode": "hls",
+             "bytes": 300, "elapsed_s": 1.0, "bps": 300.0, "ok": True, "error": None},
+            {"ts": "2026-11-24T10:45:00", "mirror": "m1", "mode": "hls",
+             "bytes": 200, "elapsed_s": 1.0, "bps": 200.0, "ok": True, "error": None},
+            {"ts": "2026-11-24T10:50:00", "mirror": "m1", "mode": "hls",
+             "bytes": 0, "elapsed_s": 1.0, "bps": 9999.0, "ok": False, "error": "fail"},
+        ]
+        state["switches"] = [
+            {"ts": "2026-10-15T10:00:00", "from": "m1", "to": "m2"},
+            {"ts": "2026-11-20T10:00:00", "from": "m2", "to": "m1"},
+        ]
+        pruned = mgr.prune_history(state)
+        self.assertEqual(len(pruned["measurements"]), 4)
+        self.assertEqual(len(pruned["switches"]), 1)
+        self.assertEqual(pruned["switches"][0]["to"], "m1")
+
+        profile = mgr.hourly_profile(pruned)
+        self.assertEqual(profile["m1"]["hls"][10], 200.0)
+
+    def test_registry_and_state_written_mode_0600(self):
+        emby_dl = self._emby()
+        cfg = self._base_config(enabled=True)
+        mgr = emby_dl.MirrorManager(cfg)
+        mgr.save_mirrors([{"name": "m1", "server_url": "http://10.10.10.8:8096"}])
+        mgr.save_state(mgr.load_state())
+        self.assertEqual(os.stat(mgr.registry_path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(mgr.state_path).st_mode & 0o777, 0o600)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
