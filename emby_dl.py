@@ -2686,6 +2686,7 @@ class MirrorManager:
             "pinned": None,
             "last_slot": None,
             "active_mirror": None,
+            "cached_probe_item_id": None,
             "measurements": [],
             "switches": [],
             "quarantine": {},
@@ -2695,7 +2696,7 @@ class MirrorManager:
         state = self._default_state()
         if not isinstance(raw, dict):
             return state
-        for key in ("pinned", "last_slot", "active_mirror"):
+        for key in ("pinned", "last_slot", "active_mirror", "cached_probe_item_id"):
             if key in raw:
                 val = raw.get(key)
                 state[key] = str(val) if val else None
@@ -3213,40 +3214,107 @@ class MirrorManager:
                     continue
             return None
 
-        candidates: List[Tuple[float, str]] = []
-        seen_ids: Set[str] = set()
-        query_path = (
-            "/Items?IncludeItemTypes=Episode&Recursive=true"
-            "&SortBy=Size&SortOrder=Ascending&Limit=5&Fields=MediaSources"
-        )
-        for _mirror, api in apis:
-            try:
-                data = api._request_json(query_path)
-            except Exception:
-                continue
-            items = data.get("Items", []) if isinstance(data, dict) else []
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                item_id = str(item.get("Id") or "").strip()
-                if not item_id or item_id in seen_ids:
-                    continue
-                seen_ids.add(item_id)
-                size = EmbyAPI.item_size(item)
-                if size is None:
-                    size = parse_int(item.get("Size"))
-                size_key = float(size) if size is not None else float("inf")
-                candidates.append((size_key, item_id))
+        if not apis:
+            return None
 
-        candidates.sort(key=lambda pair: (pair[0], pair[1]))
-        for _size_key, item_id in candidates:
+        def _positive_size(item_obj: Any) -> Optional[int]:
+            if not isinstance(item_obj, dict) or not item_obj:
+                return None
+            sz = EmbyAPI.item_size(item_obj)
+            if sz is None:
+                sz = parse_int(item_obj.get("Size"))
+            return sz if (sz is not None and sz > 0) else None
+
+        def _resolve_across(cand_id: str) -> Tuple[int, Optional[int]]:
+            matched = 0
+            best_sz: Optional[int] = None
             for _mirror, api in apis:
                 try:
-                    if api.get_item(item_id):
-                        return item_id
+                    detail = api.get_item(cand_id)
                 except Exception:
                     continue
-        return None
+                sz = _positive_size(detail)
+                if sz is not None:
+                    matched += 1
+                    if best_sz is None:
+                        best_sz = sz
+            return matched, best_sz
+
+        def _rank_key(matched: int, sz: int, cand_id: str) -> Tuple[int, int, str]:
+            return (-matched, sz, cand_id)
+
+        state = self.load_state()
+        cached_id = str(state.get("cached_probe_item_id") or "").strip()
+        if cached_id:
+            matched, sz = _resolve_across(cached_id)
+            if matched == len(apis) and sz is not None:
+                return cached_id
+
+        try:
+            ds = DatasetManager(self.downloads_path)
+            if os.path.exists(ds.central_path):
+                ds_candidates: List[Tuple[int, str]] = []
+                seen_ds: Set[str] = set()
+                for entry in ds.entries():
+                    eid = str(entry.get("episode_id") or "").strip()
+                    sz = parse_int(entry.get("size_bytes"))
+                    if not eid or eid in seen_ds or sz is None or sz <= 0:
+                        continue
+                    seen_ds.add(eid)
+                    ds_candidates.append((sz, eid))
+                ds_candidates.sort()
+                for _sz, eid in ds_candidates[:5]:
+                    matched, resolved_sz = _resolve_across(eid)
+                    if matched == len(apis) and resolved_sz is not None:
+                        return eid
+        except Exception:
+            pass
+
+        query_paths = (
+            "/Items?IncludeItemTypes=Episode&Recursive=true"
+            "&SortBy=DateCreated&SortOrder=Ascending&Limit=25&Fields=MediaSources",
+            "/Items?IncludeItemTypes=Episode&Recursive=true"
+            "&SortBy=Size&SortOrder=Ascending&Limit=50&Fields=MediaSources",
+            "/Items?IncludeItemTypes=Episode&Recursive=true"
+            "&SortBy=DateCreated&SortOrder=Descending&Limit=25&Fields=MediaSources",
+        )
+        best_overall: Optional[Tuple[int, int, str]] = None
+        checked_ids: Set[str] = set()
+
+        for query_path in query_paths:
+            batch_candidates: List[Tuple[int, str]] = []
+            for _mirror, api in apis:
+                try:
+                    data = api._request_json(query_path)
+                except Exception:
+                    continue
+                items = data.get("Items", []) if isinstance(data, dict) else []
+                found_in_mirror = 0
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    item_id = str(item.get("Id") or "").strip()
+                    sz = _positive_size(item)
+                    if not item_id or sz is None or item_id in checked_ids:
+                        continue
+                    checked_ids.add(item_id)
+                    batch_candidates.append((sz, item_id))
+                    found_in_mirror += 1
+                if found_in_mirror > 0:
+                    break
+
+            batch_candidates.sort()
+            for _sz, item_id in batch_candidates[:15]:
+                matched, resolved_sz = _resolve_across(item_id)
+                if matched <= 0 or resolved_sz is None:
+                    continue
+                cand_rank = _rank_key(matched, resolved_sz, item_id)
+                if best_overall is None or cand_rank < best_overall:
+                    best_overall = cand_rank
+                if matched == len(apis):
+                    return item_id
+
+        return best_overall[2] if best_overall is not None else None
 
     def probe_mirror(
         self,
@@ -3407,7 +3475,9 @@ class MirrorManager:
                     seg_files: List[str] = []
                     try:
                         header_file = engine._header_file()
-                        session = engine._hls_session(item_id, media_source_id)
+                        session = engine._hls_session(
+                            item_id, media_source_id, timeout=probe_timeout
+                        )
                         for seg_idx, (_dur, seg_url) in enumerate(session["segments"]):
                             seg_file = os.path.join(
                                 tmp_dir, f"probe_{sample_idx}_{seg_idx:05d}.ts"
@@ -3637,6 +3707,11 @@ class MirrorManager:
                 "best_bps": best_bps,
             })
 
+        if not item_id and not self.settings.get("probe_item_id"):
+            if any(
+                r["hls"].get("ok") or r["direct"].get("ok") for r in results
+            ):
+                state["cached_probe_item_id"] = resolved_item_id
         state = self.prune_history(state)
         self.save_state(state)
 
@@ -3794,6 +3869,8 @@ class MirrorManager:
                         }
 
         if medians_by_mirror:
+            if probe_item_id and not self.settings.get("probe_item_id"):
+                state["cached_probe_item_id"] = probe_item_id
             winner_name, switched, reason = self.choose_winner_for_slot(
                 medians_by_mirror, state
             )
@@ -4141,8 +4218,11 @@ class DownloadEngine:
         raise ServerError(f"HLS request failed: {reason}")
 
     def _hls_session(self, item_id: str, media_source_id: str,
-                     play_session_id: str = "") -> Dict[str, Any]:
+                     play_session_id: str = "",
+                     timeout: Optional[int] = None) -> Dict[str, Any]:
         session_id = play_session_id
+        req_timeout = max(1, int(timeout)) if timeout is not None else None
+        req_retries = 1 if req_timeout is not None else 3
         if not session_id:
             body = json.dumps({
                 "UserId": self.api.user_id,
@@ -4163,8 +4243,8 @@ class DownloadEngine:
             )
             info = None
             last_err: Optional[Exception] = None
-            pb_timeout = max(60, self.api.timeout)
-            for attempt in range(1, 4):
+            pb_timeout = req_timeout if req_timeout is not None else max(60, self.api.timeout)
+            for attempt in range(1, req_retries + 1):
                 try:
                     with urllib.request.urlopen(request, timeout=pb_timeout) as response:
                         info = json.loads(response.read().decode("utf-8"))
@@ -4173,11 +4253,11 @@ class DownloadEngine:
                     if exc.code in (401, 403):
                         raise AuthError(f"PlaybackInfo authentication failed (HTTP {exc.code})")
                     last_err = exc
-                    if attempt < 3:
+                    if attempt < req_retries:
                         time.sleep(2 * attempt)
                 except (TimeoutError, OSError, urllib.error.URLError) as exc:
                     last_err = exc
-                    if attempt < 3:
+                    if attempt < req_retries:
                         time.sleep(2 * attempt)
             if not info:
                 reason = getattr(last_err, "reason", str(last_err))
@@ -4200,7 +4280,7 @@ class DownloadEngine:
             "BreakOnNonKeyFrames": "True",
         })
         master_url = self.api._url(f"/Videos/{item_id}/master.m3u8?{query}")
-        master = self._fetch_text(master_url)
+        master = self._fetch_text(master_url, timeout=req_timeout, retries=req_retries)
         variant = ""
         lines = master.splitlines()
         for index, line in enumerate(lines):
@@ -4214,7 +4294,7 @@ class DownloadEngine:
             raise ServerError(f"HLS master playlist has no variant for item {item_id}")
 
         variant_url = urllib.parse.urljoin(master_url, variant)
-        playlist = self._fetch_text(variant_url)
+        playlist = self._fetch_text(variant_url, timeout=req_timeout, retries=req_retries)
         segments: List[Tuple[float, str]] = []
         pending = 0.0
         for line in playlist.splitlines():

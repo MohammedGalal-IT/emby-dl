@@ -2488,6 +2488,111 @@ class MirrorProbeTests(unittest.TestCase):
         self.assertIsNone(res["median_bps"])
         self.assertIn("content-type", (res.get("error") or "").lower())
 
+    def test_discover_probe_item_skips_zero_byte_and_prefers_shared_positive(self):
+        emby_dl = self._emby()
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        srv1.state["episodes"] = {
+            "se1": [
+                make_episode("e0", 1, "Broken Zero", 0),
+                make_episode("e_only1", 2, "Only One", 25_000),
+                make_episode("e_shared", 3, "Shared Ep", 50_000),
+            ]
+        }
+        srv2.state["episodes"] = {
+            "se1": [
+                make_episode("e0", 1, "Broken Zero", 0),
+                make_episode("e_only2", 2, "Only Two", 25_000),
+                make_episode("e_shared", 3, "Shared Ep", 50_000),
+            ]
+        }
+        cfg = self._base_config(srv1.url, probe_bytes=1024, probe_samples=1)
+        mgr = emby_dl.MirrorManager(cfg)
+        m1 = {
+            "name": "m1", "server_url": srv1.url, "username": "tester",
+            "access_token": "tok1", "user_id": "user1", "server_id": "srv",
+            "enabled": True, "priority": 1, "download_mode": "direct",
+        }
+        m2 = {
+            "name": "m2", "server_url": srv2.url, "username": "tester",
+            "access_token": "tok2", "user_id": "user1", "server_id": "srv",
+            "enabled": True, "priority": 2, "download_mode": "direct",
+        }
+        apis = [
+            (m1, emby_dl.EmbyAPI(mgr._probe_api_config(m1))),
+            (m2, emby_dl.EmbyAPI(mgr._probe_api_config(m2))),
+        ]
+        chosen = mgr.discover_probe_item(apis)
+        self.assertEqual(chosen, "e_shared")
+
+    def test_discover_probe_item_uses_dataset_and_caches_working_id(self):
+        emby_dl = self._emby()
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        cfg = self._base_config(srv1.url, probe_bytes=1024, probe_samples=1)
+        ds = emby_dl.DatasetManager(emby_dl.get_downloads_path(cfg))
+        ds.add_entry({
+            "series_name": "Alpha Show",
+            "series_id": "s1",
+            "season_id": "se2",
+            "episode_id": "e21",
+            "season_number": 2,
+            "episode_number": 1,
+            "file_name": "Alpha Show - S02E01.mkv",
+            "relative_path": "Alpha Show/Season 2/Alpha Show - S02E01.mkv",
+            "size_bytes": 40_000,
+        })
+        mgr = emby_dl.MirrorManager(cfg)
+        mgr.save_mirrors([
+            {
+                "name": "m1", "server_url": srv1.url, "username": "tester",
+                "access_token": "tok1", "user_id": "user1", "server_id": "srv",
+                "enabled": True, "priority": 1, "download_mode": "direct",
+            },
+            {
+                "name": "m2", "server_url": srv2.url, "username": "tester",
+                "access_token": "tok2", "user_id": "user1", "server_id": "srv",
+                "enabled": True, "priority": 2, "download_mode": "direct",
+            },
+        ])
+        apis = [
+            (m, emby_dl.EmbyAPI(mgr._probe_api_config(m)))
+            for m in mgr.list_mirrors()
+        ]
+        # Clear episode listing on srv1/srv2 so only get_item("e21") works if dataset is used
+        # Wait: _item() walks state["episodes"], so leave episodes intact and verify probe_mirrors_for_test caches e21
+        chosen = mgr.discover_probe_item(apis)
+        self.assertEqual(chosen, "e21")
+        out = mgr.probe_mirrors_for_test()
+        self.assertEqual(out["item_id"], "e21")
+        self.assertEqual(mgr.load_state().get("cached_probe_item_id"), "e21")
+
+    def test_hls_probe_respects_probe_timeout_on_session_setup(self):
+        emby_dl = self._emby()
+        srv = self._new_server()
+        cfg = self._base_config(srv.url, probe_bytes=1024, probe_samples=1, probe_timeout_seconds=2)
+        mgr = emby_dl.MirrorManager(cfg)
+        mirror = {
+            "name": "m_hls", "server_url": srv.url, "username": "tester",
+            "access_token": "tok1", "user_id": "user1", "server_id": "srv",
+            "enabled": True, "priority": 1, "download_mode": "hls",
+        }
+        seen_timeouts = []
+        orig_hls_session = emby_dl.DownloadEngine._hls_session
+
+        def spy_hls_session(self_engine, item_id, media_source_id, play_session_id="", timeout=None):
+            seen_timeouts.append(timeout)
+            return orig_hls_session(self_engine, item_id, media_source_id, play_session_id=play_session_id, timeout=timeout)
+
+        emby_dl.DownloadEngine._hls_session = spy_hls_session
+        try:
+            res = mgr.probe_mirror(mirror, "hls", "e11", persist_token=False)
+        finally:
+            emby_dl.DownloadEngine._hls_session = orig_hls_session
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(seen_timeouts, [2])
+
 
 class MirrorCliTests(unittest.TestCase):
     def setUp(self):
