@@ -5051,7 +5051,19 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                     mirror_manager is not None
                     and current_selection is not None
                     and current_selection.get("mode") == "auto"
+                    and mirror_max_retries > 0
                 )
+                if auto_failover:
+                    cur_batch_mirror = current_selection.get("mirror_name")
+                    if cur_batch_mirror and mirror_manager.is_quarantined(cur_batch_mirror):
+                        resynced = mirror_manager.select_mirror_for_run()
+                        new_cfg = copy.deepcopy(resynced["config"])
+                        if config.get("notifications"):
+                            new_cfg["notifications"] = copy.deepcopy(config["notifications"])
+                        current_selection = resynced
+                        current_config = new_cfg
+                        current_api = make_api(current_config)
+                        engine = DownloadEngine(current_config, current_api, dataset)
                 tried_mirrors: Set[str] = set()
                 tried_urls: Set[str] = set()
                 tried_mgmt = False
@@ -5124,12 +5136,8 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                     if cur_url:
                         tried_urls.add(cur_url)
 
-                    # Delete any partial transfer artifacts before cross-mirror retry (no cross-mirror resume).
-                    _cleanup_item_partials(downloads_path, series["name"], item, result)
-
                     if mirror_failover_count >= mirror_max_retries:
-                        if mirror_max_retries > 0:
-                            failover_exhausted = True
+                        failover_exhausted = True
                         if auth_exc is not None:
                             raise auth_exc
                         break
@@ -5153,6 +5161,9 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                             if auth_exc is not None:
                                 raise auth_exc
                             break
+
+                    # Only delete partial transfer artifacts once a cross-mirror retry is confirmed.
+                    _cleanup_item_partials(downloads_path, series["name"], item, result)
 
                     mirror_failover_count += 1
                     new_config = copy.deepcopy(next_cfg)

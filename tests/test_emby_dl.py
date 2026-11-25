@@ -3426,6 +3426,192 @@ class MirrorFailoverTests(unittest.TestCase):
         self.assertEqual(by_id["e11"]["mirror"], "m2")
         self.assertEqual(by_id["e201"]["mirror"], "m2")
 
+    def test_subsequent_episode_resyncs_when_prior_episode_exhausts_failover(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        srv3 = self._new_server()
+        srv1.state["chunk_delay_s"] = 0.0
+        srv2.state["chunk_delay_s"] = 0.02
+        srv3.state["chunk_delay_s"] = 0.05
+
+        # e11 fails on m1 and m2; with mirror_max_retries=1, e11 quarantines m1 and m2 and fails.
+        # e12 must resync off quarantined m2 onto m3 without ever hitting m1 or m2.
+        srv1.state["http500"].add("e11")
+        srv2.state["http500"].add("e11")
+        srv2.state["http500"].add("e12")
+
+        self.write_config(mirror_selection={"mirror_max_retries": 1})
+        self.add_mirror("m1", srv1.url, token="tok-1", mode="direct", priority=1)
+        self.add_mirror("m2", srv2.url, token="tok-2", mode="direct", priority=2)
+        self.add_mirror("m3", srv3.url, token="tok-3", mode="direct", priority=3)
+
+        env = {"EMBY_MIRROR_NOW": "2026-11-25T10:05:00"}
+        res = self.run_tool("download", "Alpha Show", "S1", "--json", env=env)
+        self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+        summary = self.last_json(res.stdout)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["downloaded"], 1)
+
+        # Neither m1 nor m2 may receive stream requests for e12
+        self.assertFalse(any(ep == "e12" for ep, _ in srv1.state["stream_requests"]))
+        self.assertFalse(any(ep == "e12" for ep, _ in srv2.state["stream_requests"]))
+        self.assertTrue(any(ep == "e12" for ep, _ in srv3.state["stream_requests"]))
+
+        ds = self.read_dataset()
+        self.assertEqual(len(ds["downloads"]), 1)
+        self.assertEqual(ds["downloads"][0]["episode_id"], "e12")
+        self.assertEqual(ds["downloads"][0]["mirror"], "m3")
+
+    def test_partials_preserved_when_failover_exhausted_or_disabled(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        srv1.state["chunk_delay_s"] = 0.0
+        srv2.state["chunk_delay_s"] = 0.03
+
+        self.write_config(
+            download_settings={"queue_item_reschedule_rounds": 2},
+            mirror_selection={"mirror_max_retries": 1},
+        )
+        self.add_mirror("m1", srv1.url, token="tok-1", mode="direct", priority=1)
+        self.add_mirror("m2", srv2.url, token="tok-2", mode="direct", priority=2)
+
+        emby_dl = self._emby()
+        cfg = emby_dl.load_config(str(self.config_path))
+        mgr = emby_dl.MirrorManager(
+            cfg, now_fn=lambda: emby_dl.datetime.datetime(2026, 11, 25, 10, 5, 0)
+        )
+        sel = mgr.select_mirror_for_run()
+        self.assertEqual(sel["mirror_name"], "m1")
+        api1 = emby_dl.make_api(sel["config"])
+        dataset_mgr = emby_dl.DatasetManager(str(self.downloads_dir))
+        series = emby_dl.resolve_series_item(api1, "Alpha Show", None)
+        plan = emby_dl.build_plan(
+            api1, dataset_mgr, sel["config"], series,
+            emby_dl.parse_selection(["S1", "E1"]),
+        )
+
+        dest = self.dest(1, 1)
+        part = Path(str(dest) + ".part")
+        hls_dir = Path(str(dest) + ".hls")
+        calls = []
+
+        def failing_download_item(engine_self, s_name, s_id, item, **kwargs):
+            url = engine_self.api.server_url.rstrip("/")
+            calls.append(url)
+            part.parent.mkdir(parents=True, exist_ok=True)
+            part.write_bytes(f"partial-{url}".encode("utf-8"))
+            hls_dir.mkdir(parents=True, exist_ok=True)
+            (hls_dir / "00000.ts").write_bytes(b"seg0")
+            return {
+                "status": "failed",
+                "reason": "simulated_failure",
+                "series_name": s_name,
+                "season": int(item["season"]),
+                "episode": int(item["episode"]),
+                "episode_id": item.get("episode_id", ""),
+                "media_source_id": "",
+                "source_index": 0,
+                "source_name": "",
+                "relative_path": item["relative_path"],
+                "size_bytes": None,
+            }
+
+        # (a) When failover hits mirror_max_retries=1 on m2, m1's partials are cleaned before m2,
+        #     but m2's partials are preserved because no further switch occurs.
+        orig_method = emby_dl.DownloadEngine.download_item
+        emby_dl.DownloadEngine.download_item = failing_download_item
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = emby_dl.execute_plan(
+                    plan, api1, dataset_mgr, sel["config"], "none", True,
+                    selection_info=sel, mirror_manager=mgr,
+                )
+        finally:
+            emby_dl.DownloadEngine.download_item = orig_method
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(calls, [srv1.url.rstrip("/"), srv2.url.rstrip("/")])
+        self.assertTrue(part.exists(), "final failed mirror .part must be preserved")
+        self.assertEqual(part.read_bytes(), f"partial-{srv2.url.rstrip('/')}".encode("utf-8"))
+        self.assertTrue((hls_dir / "00000.ts").exists(), "final failed mirror .hls must be preserved")
+
+        # (a2) When no unexcluded fallback exists (all other servers already failed/same URL), partials are preserved.
+        mgr.clear_quarantine("m1")
+        mgr.clear_quarantine("m2")
+        mgr.quarantine_mirror("m2", reason="down")
+        # Make mgmt_server share m1's failure by running with m1 == mgmt URL in a fresh manager
+        cfg_single = emby_dl.load_config(str(self.config_path))
+        cfg_single["server_url"] = srv1.url
+        mgr_single = emby_dl.MirrorManager(
+            cfg_single, now_fn=lambda: emby_dl.datetime.datetime(2026, 11, 25, 10, 5, 0)
+        )
+        state_single = mgr_single.load_state()
+        state_single["active_mirror"] = "m1"
+        state_single["last_slot"] = mgr_single.current_slot()
+        mgr_single.save_state(state_single)
+        sel_single = mgr_single.select_mirror_for_run()
+        self.assertEqual(sel_single["mirror_name"], "m1")
+        calls.clear()
+        shutil.rmtree(hls_dir, ignore_errors=True)
+        if part.exists():
+            part.unlink()
+
+        emby_dl.DownloadEngine.download_item = failing_download_item
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_single = emby_dl.execute_plan(
+                    plan, api1, dataset_mgr, sel_single["config"], "none", True,
+                    selection_info=sel_single, mirror_manager=mgr_single,
+                )
+        finally:
+            emby_dl.DownloadEngine.download_item = orig_method
+
+        self.assertEqual(rc_single, 1)
+        self.assertEqual(calls, [srv1.url.rstrip("/")])
+        self.assertTrue(part.exists(), ".part must be preserved when no_switch_left")
+        self.assertTrue((hls_dir / "00000.ts").exists(), ".hls must be preserved when no_switch_left")
+
+        # (b) With mirror_max_retries=0: no quarantine, no mirror switch, partials preserved,
+        #     and normal pending_queue reschedule runs on m1.
+        self.write_config(
+            download_settings={"queue_item_reschedule_rounds": 2},
+            mirror_selection={"mirror_max_retries": 0},
+        )
+        cfg0 = emby_dl.load_config(str(self.config_path))
+        mgr0 = emby_dl.MirrorManager(
+            cfg0, now_fn=lambda: emby_dl.datetime.datetime(2026, 11, 25, 10, 5, 0)
+        )
+        mgr0.clear_quarantine("m1")
+        mgr0.clear_quarantine("m2")
+        state0 = mgr0.load_state()
+        state0["active_mirror"] = "m1"
+        state0["last_slot"] = mgr0.current_slot()
+        mgr0.save_state(state0)
+        sel0 = mgr0.select_mirror_for_run()
+        self.assertEqual(sel0["mirror_name"], "m1")
+
+        calls.clear()
+        shutil.rmtree(hls_dir, ignore_errors=True)
+        if part.exists():
+            part.unlink()
+
+        emby_dl.DownloadEngine.download_item = failing_download_item
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc0 = emby_dl.execute_plan(
+                    plan, api1, dataset_mgr, sel0["config"], "none", True,
+                    selection_info=sel0, mirror_manager=mgr0,
+                )
+        finally:
+            emby_dl.DownloadEngine.download_item = orig_method
+
+        self.assertEqual(rc0, 1)
+        # Normal reschedule ran 2 rounds on m1 without touching m2
+        self.assertEqual(calls, [srv1.url.rstrip("/"), srv1.url.rstrip("/")])
+        self.assertFalse(mgr0.is_quarantined("m1"))
+        self.assertTrue(part.exists(), ".part must be preserved when mirror_max_retries=0")
+        self.assertTrue((hls_dir / "00000.ts").exists(), ".hls must be preserved when mirror_max_retries=0")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
