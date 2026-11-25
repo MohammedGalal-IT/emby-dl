@@ -4885,11 +4885,42 @@ def describe_item(item: Dict[str, Any]) -> str:
     ).strip()
 
 
+def _cleanup_item_partials(downloads_path: str, series_name: str,
+                           item: Dict[str, Any],
+                           result: Optional[Dict[str, Any]] = None) -> None:
+    """Remove any partial transfer files/directories for an item before cross-mirror retry."""
+    season = int(item["season"])
+    episode = int(item["episode"])
+    container = item.get("container") or "mkv"
+    dest_default, _, _ = episode_destination(
+        downloads_path, series_name, season, episode, container
+    )
+    candidates: Set[str] = {dest_default}
+    if item.get("path"):
+        candidates.add(str(item["path"]))
+    if result and result.get("relative_path"):
+        candidates.add(os.path.join(downloads_path, str(result["relative_path"])))
+    for dest in candidates:
+        if not dest:
+            continue
+        for suffix in (".part", ".ts", ".remux.mp4", ".remux.final", ".srt.tmp"):
+            path = dest + suffix
+            try:
+                if os.path.exists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+        hls_dir = dest + ".hls"
+        if os.path.isdir(hls_dir):
+            shutil.rmtree(hls_dir, ignore_errors=True)
+
+
 def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                  config: Dict[str, Any], progress_mode: str,
                  json_output: bool, notify_summary: bool = False,
                  mirror_meta: Optional[Dict[str, Any]] = None,
-                 mirror_manager: Optional[MirrorManager] = None) -> int:
+                 mirror_manager: Optional[MirrorManager] = None,
+                 selection_info: Optional[Dict[str, Any]] = None) -> int:
     """Download every todo item in a plan. Returns 0 ok, 1 failures."""
     series = plan["series"]
     items = plan["items"]
@@ -4909,10 +4940,14 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                             bytes_downloaded=0)
         return 0
 
-    ensure_disk_space(get_downloads_path(config), plan["summary"].get("todo_bytes"),
+    downloads_path = get_downloads_path(config)
+    ensure_disk_space(downloads_path, plan["summary"].get("todo_bytes"),
                       config, f"{series['name']} ({len(todo)} episodes)")
 
-    engine = DownloadEngine(config, api, dataset)
+    current_config = config
+    current_api = api
+    current_selection = selection_info if selection_info is not None else mirror_meta
+    engine = DownloadEngine(current_config, current_api, dataset)
     downloaded = skipped = failed = 0
     bytes_downloaded = 0
     failures: List[Dict[str, Any]] = []
@@ -4994,12 +5029,16 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
         bot_thread.start()
 
     try:
-        with DownloadLock(get_downloads_path(config)):
+        with DownloadLock(downloads_path):
             pending_queue: collections.deque[Tuple[Dict[str, Any], int]] = collections.deque(
                 (item, 1) for item in items
             )
             attempted_counter = 0
             max_reschedule_rounds = max(1, int(config.get("download_settings", {}).get("queue_item_reschedule_rounds", 2)))
+            if mirror_manager is not None:
+                mirror_max_retries = max(0, int(mirror_manager.settings.get("mirror_max_retries", 2)))
+            else:
+                mirror_max_retries = max(0, int((config.get("mirror_selection") or {}).get("mirror_max_retries", 2)))
 
             while pending_queue:
                 item, attempt_round = pending_queue.popleft()
@@ -5007,19 +5046,150 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                 if not json_output:
                     round_str = f" [retry round {attempt_round}]" if attempt_round > 1 else ""
                     info(f"--- [{attempted_counter}/{len(items)}] {describe_item(item)}{round_str} ---")
-                result = engine.download_item(
-                    series["name"], series["id"], item, progress_mode=progress_mode,
-                    source_spec=plan.get("source", "1"),
-                    mirror_meta=mirror_meta,
+
+                auto_failover = bool(
+                    mirror_manager is not None
+                    and current_selection is not None
+                    and current_selection.get("mode") == "auto"
                 )
-                status = result["status"]
+                tried_mirrors: Set[str] = set()
+                tried_urls: Set[str] = set()
+                tried_mgmt = False
+                mirror_failover_count = 0
+                failover_exhausted = False
+
+                while True:
+                    auth_exc: Optional[AuthError] = None
+                    try:
+                        result = engine.download_item(
+                            series["name"], series["id"], item, progress_mode=progress_mode,
+                            source_spec=plan.get("source", "1"),
+                            mirror_meta=current_selection,
+                        )
+                    except AuthError as exc:
+                        if not auto_failover:
+                            raise
+                        auth_exc = exc
+                        season = int(item["season"])
+                        episode_number = int(item["episode"])
+                        container = item.get("container") or "mkv"
+                        _, rel_path, _ = episode_destination(
+                            downloads_path, series["name"], season, episode_number, container
+                        )
+                        result = {
+                            "status": "failed",
+                            "reason": str(exc) or "auth_error",
+                            "series_name": series["name"],
+                            "season": season,
+                            "episode": episode_number,
+                            "episode_id": item.get("episode_id", ""),
+                            "media_source_id": item.get("media_source_id", ""),
+                            "source_index": int(item.get("source_index") or 0),
+                            "source_name": item.get("source_name", ""),
+                            "relative_path": item.get("relative_path") or rel_path,
+                            "size_bytes": None,
+                        }
+
+                    status = result["status"]
+                    if status in ("downloaded", "self_healed", "skipped"):
+                        break
+
+                    if not auto_failover:
+                        break
+
+                    # Never re-download an episode that is already recorded and present on disk.
+                    season = int(item["season"])
+                    episode_number = int(item["episode"])
+                    rec_entry = dataset.get_entry(
+                        series["name"], season, episode_number, series.get("id", "")
+                    )
+                    if rec_entry is not None:
+                        rec_rel = rec_entry.get("relative_path") or result.get("relative_path") or ""
+                        rec_path = os.path.join(downloads_path, rec_rel) if rec_rel else ""
+                        if rec_path and os.path.exists(rec_path) and not item.get("source_changed"):
+                            failover_exhausted = True
+                            break
+
+                    cur_mirror = current_selection.get("mirror_name") if current_selection else None
+                    cur_url = str(
+                        ((current_selection or {}).get("config") or current_config).get("server_url") or ""
+                    ).strip().rstrip("/")
+                    if cur_mirror:
+                        mirror_manager.quarantine_mirror(
+                            cur_mirror, reason=result.get("reason") or "download_failed"
+                        )
+                        tried_mirrors.add(cur_mirror)
+                    else:
+                        tried_mgmt = True
+                    if cur_url:
+                        tried_urls.add(cur_url)
+
+                    # Delete any partial transfer artifacts before cross-mirror retry (no cross-mirror resume).
+                    _cleanup_item_partials(downloads_path, series["name"], item, result)
+
+                    if mirror_failover_count >= mirror_max_retries:
+                        if mirror_max_retries > 0:
+                            failover_exhausted = True
+                        if auth_exc is not None:
+                            raise auth_exc
+                        break
+
+                    next_sel = mirror_manager.select_mirror_for_run(
+                        exclude_mirrors=tried_mirrors
+                    )
+                    next_mirror = next_sel.get("mirror_name")
+                    next_cfg = next_sel.get("config") or {}
+                    next_url = str(next_cfg.get("server_url") or "").strip().rstrip("/")
+
+                    if next_mirror is not None:
+                        if next_mirror in tried_mirrors:
+                            failover_exhausted = True
+                            if auth_exc is not None:
+                                raise auth_exc
+                            break
+                    else:
+                        if tried_mgmt or (next_url and next_url in tried_urls):
+                            failover_exhausted = True
+                            if auth_exc is not None:
+                                raise auth_exc
+                            break
+
+                    mirror_failover_count += 1
+                    new_config = copy.deepcopy(next_cfg)
+                    if config.get("notifications"):
+                        new_config["notifications"] = copy.deepcopy(config["notifications"])
+                    current_selection = next_sel
+                    current_config = new_config
+                    current_api = make_api(current_config)
+                    engine = DownloadEngine(current_config, current_api, dataset)
+
+                    next_label = next_mirror or "management server"
+                    if json_output:
+                        emit_json_event(
+                            "mirror_failover",
+                            from_mirror=cur_mirror,
+                            to_mirror=next_mirror,
+                            reason=result.get("reason") or "download_failed",
+                            series=series["name"],
+                            season=season,
+                            episode=episode_number,
+                            attempt=mirror_failover_count,
+                        )
+                    else:
+                        warn(
+                            f">> Mirror {cur_mirror or 'management server'} failed for "
+                            f"S{season:02d}E{episode_number:02d} ({result.get('reason') or 'failed'}); "
+                            f"retrying fresh on {next_label} "
+                            f"(mirror retry {mirror_failover_count}/{mirror_max_retries})"
+                        )
+
                 if status in ("downloaded", "self_healed"):
                     downloaded += 1
                     bytes_downloaded += int(result.get("size_bytes") or 0)
                 elif status == "skipped":
                     skipped += 1
                 else:
-                    if attempt_round < max_reschedule_rounds:
+                    if attempt_round < max_reschedule_rounds and not failover_exhausted:
                         pending_queue.append((item, attempt_round + 1))
                         if not json_output:
                             warn(f">> Rescheduled {result['relative_path']} to end of queue for retry ({result.get('reason') or 'failed'})")
@@ -5392,14 +5562,18 @@ def execute_queue(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
                   queue: List[QueueItem], progress_mode: str = "auto",
                   json_output: bool = False, notify_summary: bool = True,
                   mirror_meta: Optional[Dict[str, Any]] = None,
-                  mirror_manager: Optional[MirrorManager] = None) -> int:
+                  mirror_manager: Optional[MirrorManager] = None,
+                  selection_info: Optional[Dict[str, Any]] = None) -> int:
     """Execute a list of QueueItems sequentially with queue-level state and error isolation."""
     if not queue:
         if not json_output:
             info("Queue is empty.")
         return 0
 
-    downloads_path = get_downloads_path(config)
+    current_selection = selection_info if selection_info is not None else mirror_meta
+    current_config = config
+    current_api = api
+    downloads_path = get_downloads_path(current_config)
     total_series = len(queue)
     start_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -5504,15 +5678,29 @@ def execute_queue(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
             info(f"\n>>> [{idx}/{total_series}] Queue: {item.series} {' '.join(item.spec)}")
 
         try:
-            series = api.resolve_series(item.series, item.series_id)
+            if (
+                mirror_manager is not None
+                and current_selection is not None
+                and current_selection.get("mode") == "auto"
+            ):
+                cur_m = current_selection.get("mirror_name")
+                if cur_m and mirror_manager.is_quarantined(cur_m):
+                    next_sel = mirror_manager.select_mirror_for_run()
+                    new_cfg = copy.deepcopy(next_sel["config"])
+                    if config.get("notifications"):
+                        new_cfg["notifications"] = copy.deepcopy(config["notifications"])
+                    current_selection = next_sel
+                    current_config = new_cfg
+                    current_api = make_api(current_config)
+            series = current_api.resolve_series(item.series, item.series_id)
             selection = parse_selection(item.spec)
             source_spec = parse_source_spec(item.source)
-            plan = build_plan(api, dataset, config, series, selection,
+            plan = build_plan(current_api, dataset, current_config, series, selection,
                               resolve_unknown_sizes=False, source_spec=source_spec,
                               include_specials=item.include_specials)
-            rc = execute_plan(plan, api, dataset, config, progress_mode,
+            rc = execute_plan(plan, current_api, dataset, current_config, progress_mode,
                               json_output, notify_summary=notify_summary,
-                              mirror_meta=mirror_meta,
+                              selection_info=current_selection,
                               mirror_manager=mirror_manager)
             if rc == 0:
                 successful_series += 1
@@ -5524,7 +5712,7 @@ def execute_queue(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
             warn(f">> FAILED batch {item.series}: {exc}")
             if notify_summary:
                 notify(
-                    config,
+                    current_config,
                     f"{PROG}: Batch Alert",
                     f"Series {item.series} encountered error: {exc}. Moving to next...",
                     urgency="critical",
@@ -5536,16 +5724,30 @@ def execute_queue(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
             info(f"\n{'='*70}\nRunning auto-retry sweep pass for {failed_series} incomplete series...\n{'='*70}")
         for item, pre_plan in plans:
             try:
-                series = api.resolve_series(item.series, item.series_id)
+                if (
+                    mirror_manager is not None
+                    and current_selection is not None
+                    and current_selection.get("mode") == "auto"
+                ):
+                    cur_m = current_selection.get("mirror_name")
+                    if cur_m and mirror_manager.is_quarantined(cur_m):
+                        next_sel = mirror_manager.select_mirror_for_run()
+                        new_cfg = copy.deepcopy(next_sel["config"])
+                        if config.get("notifications"):
+                            new_cfg["notifications"] = copy.deepcopy(config["notifications"])
+                        current_selection = next_sel
+                        current_config = new_cfg
+                        current_api = make_api(current_config)
+                series = current_api.resolve_series(item.series, item.series_id)
                 selection = parse_selection(item.spec)
                 source_spec = parse_source_spec(item.source)
-                plan = build_plan(api, dataset, config, series, selection,
+                plan = build_plan(current_api, dataset, current_config, series, selection,
                                   resolve_unknown_sizes=False, source_spec=source_spec,
                                   include_specials=item.include_specials)
                 if plan["summary"]["todo"] > 0:
-                    rc = execute_plan(plan, api, dataset, config, progress_mode,
+                    rc = execute_plan(plan, current_api, dataset, current_config, progress_mode,
                                       json_output, notify_summary=notify_summary,
-                                      mirror_meta=mirror_meta,
+                                      selection_info=current_selection,
                                       mirror_manager=mirror_manager)
                     if rc == 0:
                         failed_series = max(0, failed_series - 1)
@@ -5794,7 +5996,7 @@ def cmd_download(args: argparse.Namespace, config: Dict[str, Any],
             )
             return execute_queue(api, dataset, run_config, queue, progress_mode,
                                  json_output, notify_summary=notify_summary,
-                                 mirror_meta=selection_info,
+                                 selection_info=selection_info,
                                  mirror_manager=mgr)
 
     api = make_api(run_config)
@@ -5840,7 +6042,7 @@ def cmd_download(args: argparse.Namespace, config: Dict[str, Any],
     )
     return execute_plan(plan, api, dataset, run_config, progress_mode,
                         json_output, notify_summary=notify_summary,
-                        mirror_meta=selection_info,
+                        selection_info=selection_info,
                         mirror_manager=mgr)
 
 
@@ -6096,7 +6298,7 @@ def cmd_queue(args: argparse.Namespace, config: Dict[str, Any],
 
     rc = execute_queue(api, dataset, run_config, queue, progress_mode,
                        json_output, notify_summary=notify_summary,
-                       mirror_meta=selection_info, mirror_manager=mgr)
+                       selection_info=selection_info, mirror_manager=mgr)
     if is_persistent and rc == 0:
         save_persistent_queue(downloads_path, [])
     return rc
@@ -6439,7 +6641,7 @@ def cmd_watch(args: argparse.Namespace, config: Dict[str, Any],
             if todo:
                 code = execute_plan(plan, api, dataset, run_config, progress_mode,
                                     json_output, notify_summary=notify_summary,
-                                    mirror_meta=selection_info,
+                                    selection_info=selection_info,
                                     mirror_manager=mgr)
             elif json_output:
                 emit_json_event(

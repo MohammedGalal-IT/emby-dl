@@ -6,6 +6,8 @@ No pytest required; the tool is exercised as a subprocess with real curl.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -3018,6 +3020,411 @@ class MirrorIntegrationTests(unittest.TestCase):
         self.assertEqual(ds_healed["downloads"][0]["mirror"], "")
         self.assertEqual(ds_healed["downloads"][0]["mirror_url"], "")
         self.assertIsNone(ds_healed["downloads"][0]["measured_bps"])
+
+
+class MirrorFailoverTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = Path(tempfile.mkdtemp(prefix="emby_dl_mirror_failover_"))
+        self.config_dir = self.tempdir / "cfg"
+        self.downloads_dir = self.tempdir / "dl"
+        self.config_dir.mkdir()
+        self.downloads_dir.mkdir()
+        self.config_path = self.config_dir / "config.json"
+        self.mirrors_path = self.config_dir / "mirrors.json"
+        self.state_path = self.downloads_dir / "mirror_state.json"
+        self.dataset_path = self.downloads_dir / "downloaded_dataset.json"
+        self.servers = []
+        self.mgmt_server = self._new_server()
+        self.write_config()
+
+    def tearDown(self):
+        for srv in self.servers:
+            srv.stop()
+        shutil.rmtree(self.tempdir, ignore_errors=True)
+
+    def _new_server(self) -> FakeServer:
+        srv = FakeServer()
+        self.servers.append(srv)
+        return srv
+
+    def write_config(self, **overrides):
+        config = {
+            "server_url": self.mgmt_server.url,
+            "server_id": "srv",
+            "user_id": "user1",
+            "access_token": "mgmt-token",
+            "username": "tester",
+            "downloads_path": str(self.downloads_dir),
+            "download_settings": {
+                "download_mode": "direct",
+                "speed_limit_bytes": 5000,
+                "speed_time_seconds": 1,
+                "max_retries": 1,
+                "queue_item_reschedule_rounds": 2,
+                "resume_enabled": True,
+                "resume_stall_seconds": 1,
+                "retry_delay_seconds": 0,
+                "retry_backoff_initial_seconds": 0,
+                "retry_backoff_max_seconds": 0,
+                "api_timeout_seconds": 5,
+                "api_retries": 0,
+                "head_timeout_seconds": 2,
+            },
+            "mirror_selection": {
+                "enabled": True,
+                "interval_hours": 2,
+                "switch_threshold_percent": 20,
+                "quarantine_minutes": 30,
+                "mirror_max_retries": 2,
+                "probe_bytes": 32_768,
+                "probe_samples": 2,
+                "probe_timeout_seconds": 10,
+                "probe_item_id": "e22",
+            },
+        }
+        config = deep_merge(config, overrides)
+        self.config_path.write_text(
+            json.dumps(config, ensure_ascii=False), encoding="utf-8"
+        )
+        os.chmod(self.config_path, 0o600)
+        return config
+
+    def add_mirror(self, name: str, url: str, token: str = "m-tok",
+                   mode: str = "direct", priority: int = 10) -> None:
+        res = self.run_tool(
+            "mirror", "add", name, url,
+            "--username", "tester", "--token", token,
+            "--mode", mode, "--priority", str(priority), "--json",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+    def run_tool(self, *args, env=None):
+        command = [sys.executable, str(TOOL), "--config", str(self.config_path), *args]
+        full_env = dict(os.environ)
+        if env:
+            full_env.update(env)
+        return subprocess.run(
+            command, capture_output=True, text=True, timeout=120, env=full_env
+        )
+
+    @staticmethod
+    def last_json(output: str):
+        for line in reversed(output.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                continue
+        raise AssertionError(f"no JSON in output:\n{output}")
+
+    def read_dataset(self) -> dict:
+        if not self.dataset_path.exists():
+            return {"version": 3, "downloads": [], "total_episodes": 0}
+        return json.loads(self.dataset_path.read_text(encoding="utf-8"))
+
+    def dest(self, season: int, episode: int, container: str = "mkv") -> Path:
+        return (self.downloads_dir / "Alpha Show" / f"Season {season}"
+                / f"Alpha Show - S{season:02d}E{episode:02d}.{container}")
+
+    @staticmethod
+    def _emby():
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import emby_dl
+        return emby_dl
+
+    def test_mirror_retry_cleans_partials_and_never_resumes_across_mirrors(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        srv1.state["chunk_delay_s"] = 0.0
+        srv2.state["chunk_delay_s"] = 0.03
+        # m1 succeeds on probe (e22), then truncates e11 mid-stream after probing
+        srv1.state["truncate"].add("e11")
+
+        self.add_mirror("m1", srv1.url, token="tok-1", mode="direct", priority=1)
+        self.add_mirror("m2", srv2.url, token="tok-2", mode="direct", priority=2)
+
+        # Pre-seed a partial .part file and .hls directory as if m1 left partials behind
+        dest = self.dest(1, 1)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part_path = Path(str(dest) + ".part")
+        part_path.write_bytes(b"stale-m1-partial")
+        hls_dir = Path(str(dest) + ".hls")
+        hls_dir.mkdir(parents=True, exist_ok=True)
+        (hls_dir / "00000.ts").write_bytes(b"stale-seg")
+
+        env = {"EMBY_MIRROR_NOW": "2026-11-25T10:05:00"}
+        res = self.run_tool("download", "Alpha Show", "S1", "E1", "--json", env=env)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        summary = self.last_json(res.stdout)
+        self.assertEqual(summary["downloaded"], 1)
+        self.assertEqual(summary["failed"], 0)
+
+        # Exact file downloaded cleanly from m2; no partials remain
+        self.assertTrue(dest.exists())
+        self.assertEqual(dest.stat().st_size, 60_000)
+        self.assertEqual(dest.read_bytes(), srv2.state["payloads"]["e11"])
+        self.assertFalse(part_path.exists())
+        self.assertFalse(hls_dir.exists())
+
+        # No Range header sent to m2 (no cross-mirror resume)
+        self.assertEqual(srv2.state["range_headers"], [])
+        self.assertTrue(any(ep == "e11" for ep, _ in srv1.state["stream_requests"]))
+        self.assertTrue(any(ep == "e11" for ep, _ in srv2.state["stream_requests"]))
+
+        # m1 is quarantined in mirror_state.json
+        emby_dl = self._emby()
+        cfg = emby_dl.load_config(str(self.config_path))
+        mgr = emby_dl.MirrorManager(cfg, now_fn=lambda: emby_dl.datetime.datetime(2026, 11, 25, 10, 6, 0))
+        self.assertTrue(mgr.is_quarantined("m1"))
+        self.assertFalse(mgr.is_quarantined("m2"))
+
+        # Dataset records m2
+        ds = self.read_dataset()
+        self.assertEqual(len(ds["downloads"]), 1)
+        self.assertEqual(ds["downloads"][0]["mirror"], "m2")
+        self.assertEqual(ds["downloads"][0]["mirror_url"], srv2.url)
+        self.assertEqual(ds["downloads"][0]["size_bytes"], 60_000)
+
+        # Direct execute_plan check: even if download_item leaves .part and .hls on failure,
+        # execute_plan removes both before retrying on m2.
+        dest2 = self.dest(1, 2)
+        part2 = Path(str(dest2) + ".part")
+        hls2 = Path(str(dest2) + ".hls")
+        mgr.clear_quarantine("m1")
+        state = mgr.load_state()
+        state["active_mirror"] = "m1"
+        state["last_slot"] = mgr.current_slot()
+        mgr.save_state(state)
+
+        sel = mgr.select_mirror_for_run()
+        self.assertEqual(sel["mirror_name"], "m1")
+        api1 = emby_dl.make_api(sel["config"])
+        dataset_mgr = emby_dl.DatasetManager(str(self.downloads_dir))
+        series = emby_dl.resolve_series_item(api1, "Alpha Show", None)
+        plan = emby_dl.build_plan(
+            api1, dataset_mgr, sel["config"], series,
+            emby_dl.parse_selection(["S1", "E2"]),
+        )
+
+        orig_download_item = emby_dl.DownloadEngine.download_item
+        srv2.state["range_headers"].clear()
+
+        def leaving_partials_download_item(engine_self, s_name, s_id, item, **kwargs):
+            if engine_self.api.server_url.rstrip("/") == srv1.url.rstrip("/"):
+                part2.parent.mkdir(parents=True, exist_ok=True)
+                part2.write_bytes(b"m1-leftover-part")
+                hls2.mkdir(parents=True, exist_ok=True)
+                (hls2 / "00000.ts").write_bytes(b"m1-leftover-ts")
+                return {
+                    "status": "failed",
+                    "reason": "simulated_m1_failure",
+                    "series_name": s_name,
+                    "season": int(item["season"]),
+                    "episode": int(item["episode"]),
+                    "episode_id": item.get("episode_id", ""),
+                    "media_source_id": "",
+                    "source_index": 0,
+                    "source_name": "",
+                    "relative_path": item["relative_path"],
+                    "size_bytes": None,
+                }
+            # By the time m2 runs, execute_plan must have deleted both partials!
+            assert not part2.exists(), ".part from m1 must be deleted before m2 starts"
+            assert not hls2.exists(), ".hls dir from m1 must be deleted before m2 starts"
+            return orig_download_item(engine_self, s_name, s_id, item, **kwargs)
+
+        orig_method = emby_dl.DownloadEngine.download_item
+        emby_dl.DownloadEngine.download_item = leaving_partials_download_item
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = emby_dl.execute_plan(
+                    plan, api1, dataset_mgr, sel["config"], "none", True,
+                    selection_info=sel, mirror_manager=mgr,
+                )
+        finally:
+            emby_dl.DownloadEngine.download_item = orig_method
+        self.assertEqual(rc, 0)
+        self.assertTrue(dest2.exists())
+        self.assertEqual(dest2.read_bytes(), srv2.state["payloads"]["e12"])
+        self.assertEqual(srv2.state["range_headers"], [])
+
+    def test_mirror_retry_respects_mirror_max_retries_cap(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        srv3 = self._new_server()
+        srv1.state["chunk_delay_s"] = 0.0
+        srv2.state["chunk_delay_s"] = 0.02
+        srv3.state["chunk_delay_s"] = 0.05
+        for srv in (srv1, srv2, srv3):
+            srv.state["http500"].add("e11")
+
+        self.write_config(mirror_selection={"mirror_max_retries": 1})
+        self.add_mirror("m1", srv1.url, token="tok-1", mode="direct", priority=1)
+        self.add_mirror("m2", srv2.url, token="tok-2", mode="direct", priority=2)
+        self.add_mirror("m3", srv3.url, token="tok-3", mode="direct", priority=3)
+
+        env = {"EMBY_MIRROR_NOW": "2026-11-25T10:05:00"}
+        res = self.run_tool("download", "Alpha Show", "S1", "E1", "--json", env=env)
+        self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+        summary = self.last_json(res.stdout)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["downloaded"], 0)
+
+        # m1 tried initially, m2 tried as the 1 failover retry, m3 never touched
+        self.assertTrue(any(ep == "e11" for ep, _ in srv1.state["stream_requests"]))
+        self.assertTrue(any(ep == "e11" for ep, _ in srv2.state["stream_requests"]))
+        self.assertEqual(
+            [ep for ep, _ in srv3.state["stream_requests"] if ep == "e11"], []
+        )
+        self.assertEqual(
+            [ep for ep, _ in self.mgmt_server.state["stream_requests"] if ep == "e11"], []
+        )
+        self.assertEqual(self.read_dataset()["downloads"], [])
+
+    def test_pinned_or_manual_mirror_does_not_failover_silently(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        srv1.state["http500"].add("e11")
+
+        self.add_mirror("m1", srv1.url, token="tok-1", mode="direct", priority=1)
+        self.add_mirror("m2", srv2.url, token="tok-2", mode="direct", priority=2)
+
+        # 1. Pinned mirror via `mirror set m1`
+        res_pin = self.run_tool("mirror", "set", "m1", "--json")
+        self.assertEqual(res_pin.returncode, 0, res_pin.stderr)
+
+        res1 = self.run_tool("download", "Alpha Show", "S1", "E1", "--json")
+        self.assertEqual(res1.returncode, 1, res1.stderr + res1.stdout)
+        self.assertEqual(srv2.state["stream_requests"], [])
+        self.assertGreaterEqual(
+            sum(1 for ep, _ in srv1.state["stream_requests"] if ep == "e11"), 1
+        )
+
+        # 2. Explicit `--mirror m1` after clearing pin
+        res_auto = self.run_tool("mirror", "auto", "--json")
+        self.assertEqual(res_auto.returncode, 0, res_auto.stderr)
+        srv1.state["stream_requests"].clear()
+        srv2.state["stream_requests"].clear()
+
+        res2 = self.run_tool(
+            "download", "Alpha Show", "S1", "E1", "--mirror", "m1", "--json"
+        )
+        self.assertEqual(res2.returncode, 1, res2.stderr + res2.stdout)
+        self.assertEqual(srv2.state["stream_requests"], [])
+        self.assertGreaterEqual(
+            sum(1 for ep, _ in srv1.state["stream_requests"] if ep == "e11"), 1
+        )
+
+    def test_batch_keeps_switched_mirror_and_stops_when_no_unexcluded_remains(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        srv1.state["chunk_delay_s"] = 0.0
+        srv2.state["chunk_delay_s"] = 0.03
+        # m1 fails on e11 (and would otherwise work on e12, but batch must stay on m2)
+        srv1.state["http500"].add("e11")
+
+        self.add_mirror("m1", srv1.url, token="tok-1", mode="direct", priority=1)
+        self.add_mirror("m2", srv2.url, token="tok-2", mode="direct", priority=2)
+
+        env = {"EMBY_MIRROR_NOW": "2026-11-25T10:05:00"}
+        res = self.run_tool("download", "Alpha Show", "S1", "--json", env=env)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        summary = self.last_json(res.stdout)
+        self.assertEqual(summary["downloaded"], 2)
+        self.assertEqual(summary["failed"], 0)
+
+        # e12 must never be requested from quarantined m1
+        self.assertFalse(any(ep == "e12" for ep, _ in srv1.state["stream_requests"]))
+        self.assertTrue(any(ep == "e11" for ep, _ in srv2.state["stream_requests"]))
+        self.assertTrue(any(ep == "e12" for ep, _ in srv2.state["stream_requests"]))
+
+        ds = self.read_dataset()
+        self.assertEqual(len(ds["downloads"]), 2)
+        self.assertTrue(all(e["mirror"] == "m2" for e in ds["downloads"]))
+
+        # Verify select_mirror_for_run never re-selects excluded mirror via hourly profile or LKG,
+        # and execute_plan stops if management server itself already failed.
+        emby_dl = self._emby()
+        cfg = emby_dl.load_config(str(self.config_path))
+        mgr = emby_dl.MirrorManager(cfg, now_fn=lambda: emby_dl.datetime.datetime(2026, 11, 25, 10, 10, 0))
+        mgr.clear_quarantine("m1")
+        mgr.clear_quarantine("m2")
+        state = mgr.load_state()
+        state["active_mirror"] = "m1"
+        state["last_slot"] = "2026-11-25T08:00:00"
+        state["measurements"] = [{
+            "ts": "2026-11-24T10:00:00",
+            "mirror": "m1",
+            "mode": "direct",
+            "bytes": 32768,
+            "elapsed_s": 0.05,
+            "bps": 655360.0,
+            "ok": True,
+            "error": None,
+        }]
+        mgr.save_state(state)
+
+        # Force probe failure on m1 & m2 while excluding m1; hourly profile/LKG must NOT pick m1
+        srv1.state["http500"].add("e22")
+        srv2.state["http500"].add("e22")
+        with contextlib.redirect_stderr(io.StringIO()):
+            sel_excl = mgr.select_mirror_for_run(exclude_mirrors={"m1"})
+        self.assertNotEqual(sel_excl.get("mirror_name"), "m1")
+
+        # If both mirrors AND mgmt_server fail e21, mgmt_server must only be tried once (not retried)
+        self.mgmt_server.state["http500"].add("e21")
+        self.mgmt_server.state["stream_requests"].clear()
+        srv1.state["http500"].add("e21")
+        srv2.state["http500"].add("e21")
+        res_all_fail = self.run_tool("download", "Alpha Show", "S2", "E1", "--json", env=env)
+        self.assertEqual(res_all_fail.returncode, 1)
+        mgmt_e21 = [ep for ep, _ in self.mgmt_server.state["stream_requests"] if ep == "e21"]
+        self.assertEqual(len(mgmt_e21), 1)
+
+    def test_queue_failover_propagates_across_series(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        srv1.state["chunk_delay_s"] = 0.0
+        srv2.state["chunk_delay_s"] = 0.03
+
+        # Add a second series (Beta Show) to mgmt_server, srv1, and srv2
+        for srv in (self.mgmt_server, srv1, srv2):
+            srv.state["series"].append(
+                {"Id": "s2", "Name": "Beta Show", "Type": "Series", "ProductionYear": 2022}
+            )
+            srv.state["seasons"]["s2"] = [
+                {"Id": "se20", "IndexNumber": 1, "Name": "Season 1"}
+            ]
+            srv.state["episodes"]["se20"] = [
+                make_episode("e201", 1, "Beta Pilot", 25_000)
+            ]
+            srv.state["payloads"]["e201"] = pattern_bytes(25_000, 7)
+
+        # m1 fails on Alpha Show e11; Beta Show e201 must stay on m2 without hitting m1
+        srv1.state["http500"].add("e11")
+
+        self.add_mirror("m1", srv1.url, token="tok-1", mode="direct", priority=1)
+        self.add_mirror("m2", srv2.url, token="tok-2", mode="direct", priority=2)
+
+        env = {"EMBY_MIRROR_NOW": "2026-11-25T10:05:00"}
+        res = self.run_tool(
+            "queue", "Alpha Show", "S1", "E1", "Beta Show", "S1", "E1",
+            "--json", env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertFalse(any(ep == "e201" for ep, _ in srv1.state["stream_requests"]))
+        self.assertTrue(any(ep == "e11" for ep, _ in srv2.state["stream_requests"]))
+        self.assertTrue(any(ep == "e201" for ep, _ in srv2.state["stream_requests"]))
+
+        ds = self.read_dataset()
+        by_id = {e["episode_id"]: e for e in ds["downloads"]}
+        self.assertEqual(set(by_id), {"e11", "e201"})
+        self.assertEqual(by_id["e11"]["mirror"], "m2")
+        self.assertEqual(by_id["e201"]["mirror"], "m2")
 
 
 if __name__ == "__main__":
