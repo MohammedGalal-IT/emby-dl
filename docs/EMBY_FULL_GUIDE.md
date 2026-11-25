@@ -329,7 +329,7 @@ When `notifications.telegram_bot_token` and `telegram_chat_id` are configured:
 ### v1.3.6 — 2026-11-25 (Opt-in multi-mirror selection, benchmarking & failover)
 
 - **Opt-in mirror registry & state:** Added `<config_dir>/mirrors.json` (`0600`) and `<downloads>/mirror_state.json` (`0600`), plus the `mirror_selection` config block (`enabled: false` default).
-- **`mirror` CLI subcommand:** Added `mirror list|add|remove|enable|disable|set-mode|test|set|auto|status`. `mirror test` benchmarks both `hls` and `direct` throughput for reporting only; `mirror set-mode` provides explicit manual mode control.
+- **`mirror` CLI subcommand:** Added `mirror list|add|remove|enable|disable|set-mode|test|default|set|auto|status`. `mirror default` stores `mirror_selection.default_mirror` in `config.json` (no auto-switching, falls back to the main `server_url` with a warning on any error); `mirror test` benchmarks both `hls` and `direct` throughput for reporting only; `mirror set-mode` provides explicit manual mode control.
 - **Wall-clock 2h slot selection & hysteresis:** Automatic selection probes sequentially on new 2-hour boundaries (`00:00`, `02:00`, ...), preserves the active mirror within a slot, and switches only when a challenger beats the active mirror by more than `switch_threshold_percent` (`20%`).
 - **Execution integration & quarantine failover:** Added `--mirror NAME` and `--no-mirror-switch` to `download`, `plan`, `queue`, and `watch` (distinct from `--source`). Failed auto-selected transfers quarantine the failing mirror and retry fresh on fallback mirrors without cross-mirror partial splicing.
 - **Dataset provenance:** Entries record `mirror`, `mirror_url`, and `measured_bps` without changing the episode deduplication key.

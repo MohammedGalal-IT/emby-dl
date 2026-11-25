@@ -1687,6 +1687,7 @@ class MirrorManagerUnitTests(unittest.TestCase):
         self.assertEqual(emby_dl.MIRROR_STATE_FILENAME, "mirror_state.json")
         self.assertEqual(emby_dl.DEFAULT_CONFIG["mirror_selection"], {
             "enabled": False,
+            "default_mirror": "",
             "interval_hours": 2,
             "switch_threshold_percent": 20,
             "quarantine_minutes": 30,
@@ -1811,6 +1812,53 @@ class MirrorManagerUnitTests(unittest.TestCase):
         mgr_disabled.save_state(state)
         mgr_enabled = emby_dl.MirrorManager(self._base_config(enabled=True))
         self.assertEqual(mgr_enabled.resolve_selection_override(), ("auto", None))
+
+    def test_default_mirror_precedence_and_invalid_fallback(self):
+        emby_dl = self._emby()
+        self.assertEqual(emby_dl.DEFAULT_CONFIG["mirror_selection"]["default_mirror"], "")
+
+        cfg = self._base_config(enabled=False, default_mirror="m1")
+        mgr = emby_dl.MirrorManager(cfg)
+        mgr.save_mirrors([
+            {"name": "m1", "server_url": "http://a", "enabled": True, "priority": 1},
+            {"name": "m2", "server_url": "http://b", "enabled": True, "priority": 2},
+            {"name": "m_off", "server_url": "http://c", "enabled": False, "priority": 3},
+        ])
+
+        mode, m = mgr.resolve_selection_override()
+        self.assertEqual(mode, "default_mirror")
+        self.assertEqual(m["name"], "m1")
+
+        # --mirror, --no-mirror-switch, and pinned all beat default_mirror
+        self.assertEqual(mgr.resolve_selection_override(mirror_arg="m2")[0], "cli_mirror")
+        self.assertEqual(mgr.resolve_selection_override(no_mirror_switch=True), ("cli_no_switch", None))
+        st = mgr.load_state()
+        st["pinned"] = "m2"
+        mgr.save_state(st)
+        self.assertEqual(mgr.resolve_selection_override()[0], "pinned")
+        st["pinned"] = None
+        mgr.save_state(st)
+
+        # Unknown or disabled default_mirror warns and falls back to management server (no UsageError)
+        mgr_bad = emby_dl.MirrorManager(self._base_config(enabled=False, default_mirror="missing"))
+        mode_bad, m_bad = mgr_bad.resolve_selection_override()
+        self.assertEqual(mode_bad, "default_mirror_invalid")
+        self.assertIsNone(m_bad)
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            sel_bad = mgr_bad.select_mirror_for_run()
+        self.assertEqual(sel_bad["mode"], "default_mirror_fallback")
+        self.assertIsNone(sel_bad["mirror_name"])
+        self.assertIn("missing", sel_bad["warning"])
+        self.assertIn("missing", stderr_buf.getvalue())
+
+        mgr_off = emby_dl.MirrorManager(self._base_config(enabled=False, default_mirror="m_off"))
+        self.assertEqual(mgr_off.resolve_selection_override()[0], "default_mirror_invalid")
+
+        # enabled=True runs auto-selection even when default_mirror is set
+        mgr_auto = emby_dl.MirrorManager(self._base_config(enabled=True, default_mirror="m1"))
+        self.assertEqual(mgr_auto.resolve_selection_override(), ("auto", None))
+
 
     def test_hysteresis_and_cold_start(self):
         emby_dl = self._emby()
@@ -3046,6 +3094,68 @@ class MirrorCliTests(unittest.TestCase):
                 for match in re.findall(r"FAIL \([^)]*\)", line):
                     self.assertLessEqual(len(match), 18, f"Column overflow: {match!r}")
 
+    def test_mirror_default_show_choose_and_clear(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        self.assertEqual(self.run_tool("mirror", "add", "m1", srv1.url, "--username", "tester", "--token", "secret-tok-1").returncode, 0)
+        self.assertEqual(self.run_tool("mirror", "add", "m2", srv2.url, "--username", "tester", "--token", "secret-tok-2", "--mode", "direct").returncode, 0)
+
+        # Show registered mirrors and current default (null)
+        res_show = self.run_tool("mirror", "default", "--json")
+        self.assertEqual(res_show.returncode, 0, res_show.stderr + res_show.stdout)
+        self.assertNotIn("secret-tok-1", res_show.stdout)
+        self.assertNotIn("secret-tok-2", res_show.stdout)
+        show_data = self.last_json(res_show.stdout)
+        self.assertIsNone(show_data["default_mirror"])
+        self.assertEqual([m["name"] for m in show_data["mirrors"]], ["m1", "m2"])
+
+        # Choose default mirror while passing --downloads-dir: must preserve original downloads_path in config.json
+        alt_dl = self.tempdir / "alt_dl"
+        alt_dl.mkdir()
+        proc_set = subprocess.run(
+            [
+                sys.executable, str(TOOL),
+                "--config", str(self.config_path),
+                "--downloads-dir", str(alt_dl),
+                "mirror", "default", "m2", "--json",
+            ],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc_set.returncode, 0, proc_set.stderr + proc_set.stdout)
+        set_data = self.last_json(proc_set.stdout)
+        self.assertEqual(set_data["default_mirror"], "m2")
+
+        disk_cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(disk_cfg["mirror_selection"]["default_mirror"], "m2")
+        self.assertEqual(disk_cfg["downloads_path"], str(self.downloads_dir))
+
+        # Plain output lists registered mirrors and marks default
+        res_plain = self.run_tool("mirror", "default")
+        self.assertEqual(res_plain.returncode, 0, res_plain.stderr)
+        self.assertIn("m1", res_plain.stdout)
+        self.assertIn("m2", res_plain.stdout)
+        self.assertIn("default", res_plain.stdout.lower())
+
+        res_list = self.run_tool("mirror", "list", "--json")
+        list_data = self.last_json(res_list.stdout)
+        self.assertEqual(list_data["default_mirror"], "m2")
+        self.assertTrue(next(m for m in list_data["mirrors"] if m["name"] == "m2")["default"])
+
+        res_status = self.run_tool("mirror", "status", "--json")
+        self.assertEqual(self.last_json(res_status.stdout)["default_mirror"], "m2")
+
+        # Unknown mirror exits 4 and lists available mirrors
+        res_bad = self.run_tool("mirror", "default", "nope", "--json")
+        self.assertEqual(res_bad.returncode, 4)
+
+        # Clear default mirror
+        res_clr = self.run_tool("mirror", "default", "--clear", "--json")
+        self.assertEqual(res_clr.returncode, 0, res_clr.stderr)
+        self.assertIsNone(self.last_json(res_clr.stdout)["default_mirror"])
+        disk_cfg2 = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(disk_cfg2["mirror_selection"]["default_mirror"], "")
+
+
 
 class MirrorIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -3429,6 +3539,33 @@ class MirrorIntegrationTests(unittest.TestCase):
         self.assertEqual(ds_healed["downloads"][0]["mirror"], "")
         self.assertEqual(ds_healed["downloads"][0]["mirror_url"], "")
         self.assertIsNone(ds_healed["downloads"][0]["measured_bps"])
+
+    def test_default_mirror_used_without_auto_switch_and_advisory_plan(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        self.write_config(mirror_selection={"enabled": False, "default_mirror": "m1"})
+        self.add_mirror("m1", srv1.url, token="tok-1", mode="direct", priority=1)
+        self.add_mirror("m2", srv2.url, token="tok-2", mode="direct", priority=2)
+
+        res_plan = self.run_tool("plan", "Alpha Show", "S1", "E1", "--json")
+        self.assertEqual(res_plan.returncode, 0, res_plan.stderr + res_plan.stdout)
+        plan_data = self.last_json(res_plan.stdout)
+        self.assertEqual(plan_data["mirror"]["mode"], "default_mirror")
+        self.assertEqual(plan_data["mirror"]["name"], "m1")
+        self.assertFalse(self.state_path.exists())
+
+        res_dl = self.run_tool("download", "Alpha Show", "S1", "E1", "--json")
+        self.assertEqual(res_dl.returncode, 0, res_dl.stderr + res_dl.stdout)
+        self.assertEqual(self.last_json(res_dl.stdout)["downloaded"], 1)
+        self.assertEqual(len(srv1.state["stream_requests"]), 1)
+        self.assertEqual(srv2.state["stream_requests"], [])
+        self.assertEqual(self.mgmt_server.state["stream_requests"], [])
+        self.assertFalse(self.state_path.exists())
+        ds = self.read_dataset()
+        self.assertEqual(ds["downloads"][0]["mirror"], "m1")
+        self.assertEqual(ds["downloads"][0]["mirror_url"], srv1.url)
+        self.assertIsNone(ds["downloads"][0]["measured_bps"])
+
 
 
 class MirrorFailoverTests(unittest.TestCase):
@@ -4042,6 +4179,56 @@ class MirrorFailoverTests(unittest.TestCase):
         self.assertEqual(srv1.state["stream_requests"], [])
         self.assertEqual(srv1.state["hls_requests"], [])
         self.assertEqual(srv1.state["playback_info_requests"], [])
+
+    def test_default_mirror_down_or_error_falls_back_to_main_server(self):
+        srv_down = self._new_server()
+        down_url = srv_down.url
+        srv_down.stop()
+        srv_other = self._new_server()
+
+        # Case A: default mirror is unreachable/down at startup -> warns and falls back to main server (not srv_other)
+        self.write_config(mirror_selection={"enabled": False, "default_mirror": "m_down"})
+        self.add_mirror("m_down", down_url, token="tok-down", mode="direct", priority=1)
+        self.add_mirror("m_other", srv_other.url, token="tok-other", mode="direct", priority=2)
+
+        res_down = self.run_tool("download", "Alpha Show", "S1", "E1", "--json")
+        self.assertEqual(res_down.returncode, 0, res_down.stderr + res_down.stdout)
+        self.assertIn("m_down", res_down.stderr)
+        self.assertEqual(self.last_json(res_down.stdout)["downloaded"], 1)
+        self.assertEqual(len(self.mgmt_server.state["stream_requests"]), 1)
+        self.assertEqual(srv_other.state["stream_requests"], [])
+
+        # Case B: default mirror fails mid-episode (HTTP 500 / truncated) -> cleans partials and falls back to main server
+        srv_bad = self._new_server()
+        srv_bad.state["truncate"].add("e12")
+        self.write_config(
+            download_settings={"resume_enabled": True, "max_retries": 0},
+            mirror_selection={"enabled": False, "default_mirror": "m_bad"},
+        )
+        self.add_mirror("m_bad", srv_bad.url, token="tok-bad", mode="direct", priority=1)
+
+        res_err = self.run_tool("download", "Alpha Show", "S1", "E2", "--json")
+        self.assertEqual(res_err.returncode, 0, res_err.stderr + res_err.stdout)
+        self.assertEqual(self.last_json(res_err.stdout)["downloaded"], 1)
+        self.assertEqual(self.mgmt_server.state["range_headers"], [])
+        self.assertTrue(any(ep == "e12" for ep, _ in self.mgmt_server.state["stream_requests"]))
+        self.assertEqual(srv_other.state["stream_requests"], [])
+        ds = self.read_dataset()
+        by_id = {e["episode_id"]: e for e in ds["downloads"]}
+        self.assertEqual(by_id["e12"]["mirror"], "")
+        self.assertEqual(self.dest(1, 2).stat().st_size, 50_000)
+
+        # Case C: default mirror fails auth -> warns and falls back to main server
+        srv_auth = self._new_server()
+        srv_auth.state["reject_tokens"] = {"tok-bad-auth"}
+        srv_auth.state["users"] = {}
+        self.write_config(mirror_selection={"enabled": False, "default_mirror": "m_auth"})
+        self.add_mirror("m_auth", srv_auth.url, token="tok-bad-auth", mode="direct", priority=1)
+        res_auth = self.run_tool("download", "Alpha Show", "S2", "E1", "--json")
+        self.assertEqual(res_auth.returncode, 0, res_auth.stderr + res_auth.stdout)
+        self.assertIn("m_auth", res_auth.stderr)
+        self.assertEqual(self.last_json(res_auth.stdout)["downloaded"], 1)
+        self.assertEqual(self.dest(2, 1).stat().st_size, 40_000)
 
 
 if __name__ == "__main__":

@@ -127,6 +127,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "mirror_selection": {
         "enabled": False,
+        "default_mirror": "",
         "interval_hours": 2,
         "switch_threshold_percent": 20,
         "quarantine_minutes": 30,
@@ -2881,6 +2882,10 @@ class MirrorManager:
         if no_mirror_switch:
             return ("cli_no_switch", None)
         if not self.has_mirrors():
+            if not bool(self.settings.get("enabled", False)) and str(
+                self.settings.get("default_mirror") or ""
+            ).strip():
+                return ("default_mirror_invalid", None)
             return ("disabled", None)
         state = self.load_state()
         pinned_name = state.get("pinned")
@@ -2889,8 +2894,37 @@ class MirrorManager:
             if pinned_mirror is not None and pinned_mirror.get("enabled", True):
                 return ("pinned", pinned_mirror)
         if not bool(self.settings.get("enabled", False)):
+            default_name = str(self.settings.get("default_mirror") or "").strip()
+            if default_name:
+                default_mirror = self.get_mirror(default_name)
+                if default_mirror is not None and default_mirror.get("enabled", True):
+                    return ("default_mirror", default_mirror)
+                return ("default_mirror_invalid", None)
             return ("disabled", None)
         return ("auto", None)
+
+    def fallback_to_management_server(
+        self,
+        reason: str,
+        slot: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        slot_val = slot or self.current_slot()
+        default_name = str(self.settings.get("default_mirror") or "").strip()
+        mgmt_url = str(self.config.get("server_url") or "").strip().rstrip("/")
+        label = f"Default mirror {default_name!r}" if default_name else "Default mirror"
+        warning_msg = (
+            f"{label} failed ({reason}); falling back to main server {mgmt_url}."
+        )
+        warn(warning_msg)
+        return {
+            "mode": "default_mirror_fallback",
+            "mirror_name": None,
+            "mirror": None,
+            "config": copy.deepcopy(self.config),
+            "measured_bps": None,
+            "slot": slot_val,
+            "warning": warning_msg,
+        }
 
     def _latest_ok_bps(
         self,
@@ -2949,6 +2983,23 @@ class MirrorManager:
                 "measured_bps": None,
                 "mode": "cli_no_switch",
                 "note": "management server (--no-mirror-switch)",
+            }
+        if override_mode == "default_mirror" and override_mirror is not None:
+            return {
+                "name": override_mirror["name"],
+                "url": override_mirror.get("server_url") or "",
+                "measured_bps": None,
+                "mode": "default_mirror",
+                "note": "default mirror (not measured)",
+            }
+        if override_mode == "default_mirror_invalid":
+            default_name = str(self.settings.get("default_mirror") or "").strip()
+            return {
+                "name": None,
+                "url": None,
+                "measured_bps": None,
+                "mode": "default_mirror_fallback",
+                "note": f"default mirror {default_name!r} unavailable (management server)",
             }
         if override_mode == "disabled":
             note = (
@@ -3771,6 +3822,30 @@ class MirrorManager:
                 "slot": slot,
                 "warning": None,
             }
+        if override_mode == "default_mirror" and override_mirror is not None:
+            ok_auth, auth_err = self.authenticate_mirror(override_mirror, persist=True)
+            if ok_auth:
+                return {
+                    "mode": "default_mirror",
+                    "mirror_name": override_mirror["name"],
+                    "mirror": copy.deepcopy(override_mirror),
+                    "config": overlay_mirror_config(self.config, override_mirror),
+                    "measured_bps": None,
+                    "slot": slot,
+                    "warning": None,
+                }
+            return self.fallback_to_management_server(
+                auth_err or "mirror unreachable or auth failed", slot=slot
+            )
+        if override_mode == "default_mirror_invalid":
+            default_name = str(self.settings.get("default_mirror") or "").strip()
+            existing = self.get_mirror(default_name) if default_name else None
+            reason = (
+                "mirror is disabled"
+                if existing is not None
+                else "mirror not found in mirrors.json"
+            )
+            return self.fallback_to_management_server(reason, slot=slot)
 
         state = self.load_state()
         all_mirrors = self.list_mirrors()
@@ -3966,6 +4041,27 @@ class MirrorManager:
                     "mirror_name": lkg_name,
                     "mirror": copy.deepcopy(lkg_mirror),
                     "config": overlay_mirror_config(self.config, lkg_mirror),
+                    "measured_bps": None,
+                    "slot": slot,
+                    "warning": warning_msg,
+                }
+
+        default_fb_name = str(self.settings.get("default_mirror") or "").strip()
+        if default_fb_name:
+            default_fb_mirror = next(
+                (m for m in fallback_pool if m["name"] == default_fb_name), None
+            )
+            if default_fb_mirror is not None:
+                warning_msg = (
+                    f"Mirror probe failed ({detail}); "
+                    f"falling back to configured default mirror {default_fb_name!r}"
+                )
+                warn(warning_msg)
+                return {
+                    "mode": "auto",
+                    "mirror_name": default_fb_name,
+                    "mirror": copy.deepcopy(default_fb_mirror),
+                    "config": overlay_mirror_config(self.config, default_fb_mirror),
                     "measured_bps": None,
                     "slot": slot,
                     "warning": warning_msg,
@@ -5126,6 +5222,11 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                     and current_selection.get("mode") == "auto"
                     and mirror_max_retries > 0
                 )
+                default_fallback = bool(
+                    mirror_manager is not None
+                    and current_selection is not None
+                    and current_selection.get("mode") == "default_mirror"
+                )
                 if auto_failover:
                     cur_batch_mirror = current_selection.get("mirror_name")
                     if cur_batch_mirror and mirror_manager.is_quarantined(cur_batch_mirror):
@@ -5151,10 +5252,11 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                             source_spec=plan.get("source", "1"),
                             mirror_meta=current_selection,
                         )
-                    except AuthError as exc:
-                        if not auto_failover:
+                    except (AuthError, ServerError, ConfigError) as exc:
+                        if not (auto_failover or default_fallback):
                             raise
-                        auth_exc = exc
+                        if isinstance(exc, AuthError):
+                            auth_exc = exc
                         season = int(item["season"])
                         episode_number = int(item["episode"])
                         container = item.get("container") or "mkv"
@@ -5163,7 +5265,7 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                         )
                         result = {
                             "status": "failed",
-                            "reason": str(exc) or "auth_error",
+                            "reason": str(exc) or type(exc).__name__,
                             "series_name": series["name"],
                             "season": season,
                             "episode": episode_number,
@@ -5178,6 +5280,55 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                     status = result["status"]
                     if status in ("downloaded", "self_healed", "skipped"):
                         break
+
+                    if default_fallback:
+                        cur_mirror = current_selection.get("mirror_name") if current_selection else None
+                        cur_url = str(
+                            ((current_selection or {}).get("config") or current_config).get("server_url") or ""
+                        ).strip().rstrip("/")
+                        mgmt_url = str(mirror_manager.config.get("server_url") or "").strip().rstrip("/")
+                        if cur_url and mgmt_url and cur_url == mgmt_url:
+                            if auth_exc is not None:
+                                raise auth_exc
+                            break
+
+                        season = int(item["season"])
+                        episode_number = int(item["episode"])
+                        rec_entry = dataset.get_entry(
+                            series["name"], season, episode_number, series.get("id", "")
+                        )
+                        if rec_entry is not None:
+                            rec_rel = rec_entry.get("relative_path") or result.get("relative_path") or ""
+                            rec_path = os.path.join(downloads_path, rec_rel) if rec_rel else ""
+                            if rec_path and os.path.exists(rec_path) and not item.get("source_changed"):
+                                failover_exhausted = True
+                                break
+
+                        _cleanup_item_partials(downloads_path, series["name"], item, result)
+                        next_sel = mirror_manager.fallback_to_management_server(
+                            result.get("reason") or "download_failed",
+                            slot=(current_selection or {}).get("slot"),
+                        )
+                        new_config = copy.deepcopy(next_sel["config"])
+                        if config.get("notifications"):
+                            new_config["notifications"] = copy.deepcopy(config["notifications"])
+                        current_selection = next_sel
+                        current_config = new_config
+                        current_api = make_api(current_config)
+                        engine = DownloadEngine(current_config, current_api, dataset)
+                        default_fallback = False
+                        if json_output:
+                            emit_json_event(
+                                "mirror_failover",
+                                from_mirror=cur_mirror,
+                                to_mirror=None,
+                                reason=result.get("reason") or "download_failed",
+                                series=series["name"],
+                                season=season,
+                                episode=episode_number,
+                                attempt=1,
+                            )
+                        continue
 
                     if not auto_failover:
                         break
@@ -6070,9 +6221,6 @@ def cmd_download(args: argparse.Namespace, config: Dict[str, Any],
             mirror_arg=mirror_arg, no_mirror_switch=no_mirror_switch
         )
         run_config = selection_info["config"]
-        api = make_api(run_config)
-        dataset = DatasetManager(get_downloads_path(run_config))
-        progress_mode = "json" if json_output else (getattr(args, "progress", None) or "auto")
         if getattr(args, "notify", False):
             run_config.setdefault("notifications", {})["desktop"] = True
         webhook = getattr(args, "webhook", None)
@@ -6084,10 +6232,36 @@ def cmd_download(args: argparse.Namespace, config: Dict[str, Any],
             or run_config.get("notifications", {}).get("webhook_url")
             or run_config.get("notifications", {}).get("telegram_bot_token")
         )
-        return execute_queue(api, dataset, run_config, queue, progress_mode,
-                             json_output, notify_summary=notify_summary,
-                             selection_info=selection_info,
-                             mirror_manager=mgr)
+        progress_mode = "json" if json_output else (getattr(args, "progress", None) or "auto")
+        try:
+            api = make_api(run_config)
+            dataset = DatasetManager(get_downloads_path(run_config))
+            return execute_queue(api, dataset, run_config, queue, progress_mode,
+                                 json_output, notify_summary=notify_summary,
+                                 selection_info=selection_info,
+                                 mirror_manager=mgr)
+        except ToolError as exc:
+            if (
+                selection_info.get("mode") == "default_mirror"
+                and not isinstance(exc, UsageError)
+                and str(run_config.get("server_url") or "").strip().rstrip("/")
+                != str(config.get("server_url") or "").strip().rstrip("/")
+            ):
+                selection_info = mgr.fallback_to_management_server(
+                    str(exc), slot=selection_info.get("slot")
+                )
+                run_config = selection_info["config"]
+                if getattr(args, "notify", False):
+                    run_config.setdefault("notifications", {})["desktop"] = True
+                if webhook:
+                    run_config.setdefault("notifications", {})["webhook_url"] = webhook
+                api = make_api(run_config)
+                dataset = DatasetManager(get_downloads_path(run_config))
+                return execute_queue(api, dataset, run_config, queue, progress_mode,
+                                     json_output, notify_summary=notify_summary,
+                                     selection_info=selection_info,
+                                     mirror_manager=mgr)
+            raise
 
     series_name, spec_tokens = normalize_series_selection(
         getattr(args, "series", None), resolution_for(args), series_id)
@@ -6097,12 +6271,32 @@ def cmd_download(args: argparse.Namespace, config: Dict[str, Any],
         mirror_arg=mirror_arg, no_mirror_switch=no_mirror_switch
     )
     run_config = selection_info["config"]
-    api = make_api(run_config)
-    series = resolve_series_item(api, series_name, series_id)
-    dataset = DatasetManager(get_downloads_path(run_config))
-    plan = build_plan(api, dataset, run_config, series, selection,
-                      resolve_unknown_sizes=False, source_spec=source_spec,
-                      include_specials=bool(getattr(args, "include_specials", False)))
+    try:
+        api = make_api(run_config)
+        series = resolve_series_item(api, series_name, series_id)
+        dataset = DatasetManager(get_downloads_path(run_config))
+        plan = build_plan(api, dataset, run_config, series, selection,
+                          resolve_unknown_sizes=False, source_spec=source_spec,
+                          include_specials=bool(getattr(args, "include_specials", False)))
+    except ToolError as exc:
+        if (
+            selection_info.get("mode") == "default_mirror"
+            and not isinstance(exc, UsageError)
+            and str(run_config.get("server_url") or "").strip().rstrip("/")
+            != str(config.get("server_url") or "").strip().rstrip("/")
+        ):
+            selection_info = mgr.fallback_to_management_server(
+                str(exc), slot=selection_info.get("slot")
+            )
+            run_config = selection_info["config"]
+            api = make_api(run_config)
+            series = resolve_series_item(api, series_name, series_id)
+            dataset = DatasetManager(get_downloads_path(run_config))
+            plan = build_plan(api, dataset, run_config, series, selection,
+                              resolve_unknown_sizes=False, source_spec=source_spec,
+                              include_specials=bool(getattr(args, "include_specials", False)))
+        else:
+            raise
 
     if json_output:
         emit_json_event(
@@ -6373,8 +6567,6 @@ def cmd_queue(args: argparse.Namespace, config: Dict[str, Any],
         mirror_arg=mirror_arg, no_mirror_switch=no_mirror_switch
     )
     run_config = selection_info["config"]
-    api = make_api(run_config)
-    dataset = DatasetManager(get_downloads_path(run_config))
 
     progress_mode = "json" if json_output else (getattr(args, "progress", None) or "auto")
     if getattr(args, "notify", False):
@@ -6390,9 +6582,34 @@ def cmd_queue(args: argparse.Namespace, config: Dict[str, Any],
         or run_config.get("notifications", {}).get("telegram_bot_token")
     )
 
-    rc = execute_queue(api, dataset, run_config, queue, progress_mode,
-                       json_output, notify_summary=notify_summary,
-                       selection_info=selection_info, mirror_manager=mgr)
+    try:
+        api = make_api(run_config)
+        dataset = DatasetManager(get_downloads_path(run_config))
+        rc = execute_queue(api, dataset, run_config, queue, progress_mode,
+                           json_output, notify_summary=notify_summary,
+                           selection_info=selection_info, mirror_manager=mgr)
+    except ToolError as exc:
+        if (
+            selection_info.get("mode") == "default_mirror"
+            and not isinstance(exc, UsageError)
+            and str(run_config.get("server_url") or "").strip().rstrip("/")
+            != str(config.get("server_url") or "").strip().rstrip("/")
+        ):
+            selection_info = mgr.fallback_to_management_server(
+                str(exc), slot=selection_info.get("slot")
+            )
+            run_config = selection_info["config"]
+            if getattr(args, "notify", False):
+                run_config.setdefault("notifications", {})["desktop"] = True
+            if webhook:
+                run_config.setdefault("notifications", {})["webhook_url"] = webhook
+            api = make_api(run_config)
+            dataset = DatasetManager(get_downloads_path(run_config))
+            rc = execute_queue(api, dataset, run_config, queue, progress_mode,
+                               json_output, notify_summary=notify_summary,
+                               selection_info=selection_info, mirror_manager=mgr)
+        else:
+            raise
     if is_persistent and rc == 0:
         save_persistent_queue(downloads_path, [])
     return rc
@@ -6713,12 +6930,32 @@ def cmd_watch(args: argparse.Namespace, config: Dict[str, Any],
                 mirror_arg=mirror_arg, no_mirror_switch=no_mirror_switch
             )
             run_config = selection_info["config"]
-            api = make_api(run_config)
-            series = resolve_series_item(api, series_name, series_id)
-            dataset = DatasetManager(get_downloads_path(run_config))
-            plan = build_plan(api, dataset, run_config, series, selection,
-                              resolve_unknown_sizes=False, source_spec=source_spec,
-                              include_specials=bool(getattr(args, "include_specials", False)))
+            try:
+                api = make_api(run_config)
+                series = resolve_series_item(api, series_name, series_id)
+                dataset = DatasetManager(get_downloads_path(run_config))
+                plan = build_plan(api, dataset, run_config, series, selection,
+                                  resolve_unknown_sizes=False, source_spec=source_spec,
+                                  include_specials=bool(getattr(args, "include_specials", False)))
+            except ToolError as exc:
+                if (
+                    selection_info.get("mode") == "default_mirror"
+                    and not isinstance(exc, UsageError)
+                    and str(run_config.get("server_url") or "").strip().rstrip("/")
+                    != str(config.get("server_url") or "").strip().rstrip("/")
+                ):
+                    selection_info = mgr.fallback_to_management_server(
+                        str(exc), slot=selection_info.get("slot")
+                    )
+                    run_config = selection_info["config"]
+                    api = make_api(run_config)
+                    series = resolve_series_item(api, series_name, series_id)
+                    dataset = DatasetManager(get_downloads_path(run_config))
+                    plan = build_plan(api, dataset, run_config, series, selection,
+                                      resolve_unknown_sizes=False, source_spec=source_spec,
+                                      include_specials=bool(getattr(args, "include_specials", False)))
+                else:
+                    raise
             todo = plan["summary"]["todo"]
             if json_output:
                 emit_json_event(
@@ -7042,6 +7279,7 @@ def cmd_mirror(args: argparse.Namespace, config: Dict[str, Any],
         state = mgr.load_state()
         active = state.get("active_mirror")
         pinned = state.get("pinned")
+        default_mirror = str(mgr.settings.get("default_mirror") or "").strip() or None
         measurements = state.get("measurements", [])
         out: List[Dict[str, Any]] = []
         for m in mirrors:
@@ -7061,6 +7299,7 @@ def cmd_mirror(args: argparse.Namespace, config: Dict[str, Any],
             entry = mask_mirror_entry(m)
             entry["active"] = (m["name"] == active)
             entry["pinned"] = (m["name"] == pinned)
+            entry["default"] = (m["name"] == default_mirror)
             entry["last_bps"] = last_bps
             entry["quarantined"] = mgr.is_quarantined(m["name"], state)
             out.append(entry)
@@ -7070,6 +7309,7 @@ def cmd_mirror(args: argparse.Namespace, config: Dict[str, Any],
                 "mirrors": out,
                 "active_mirror": active,
                 "pinned": pinned,
+                "default_mirror": default_mirror,
             })
             return 0
 
@@ -7082,6 +7322,8 @@ def cmd_mirror(args: argparse.Namespace, config: Dict[str, Any],
         info(f"Mirrors ({len(out)}):")
         for m in out:
             flags = []
+            if m["default"]:
+                flags.append("default")
             if m["active"]:
                 flags.append("active")
             if m["pinned"]:
@@ -7339,6 +7581,162 @@ def cmd_mirror(args: argparse.Namespace, config: Dict[str, Any],
             info("Cleared pinned mirror; automatic mirror selection restored.")
         return 0
 
+    if action == "default":
+        clear_flag = bool(getattr(args, "clear", False))
+        if clear_flag and items:
+            raise UsageError(f"Usage: {PROG} mirror default [--clear | <name>]")
+        if len(items) > 1:
+            raise UsageError(f"Usage: {PROG} mirror default [--clear | <name>]")
+
+        mirrors = mgr.list_mirrors()
+        state = mgr.load_state()
+        measurements = state.get("measurements", [])
+        cur_default = str(mgr.settings.get("default_mirror") or "").strip()
+        auto_enabled = bool(mgr.settings.get("enabled", False))
+
+        def _persist_default(new_name: str) -> str:
+            config.setdefault("mirror_selection", {})["default_mirror"] = new_name
+            mgr.settings["default_mirror"] = new_name
+            target = config.get("_config_path")
+            if target and os.path.exists(target) and not target.endswith(".emby_config"):
+                try:
+                    with open(target, "r", encoding="utf-8") as handle:
+                        raw_cfg = json.load(handle)
+                except (json.JSONDecodeError, OSError):
+                    raw_cfg = None
+                if isinstance(raw_cfg, dict):
+                    ms_raw = raw_cfg.setdefault("mirror_selection", {})
+                    if not isinstance(ms_raw, dict):
+                        ms_raw = {}
+                        raw_cfg["mirror_selection"] = ms_raw
+                    ms_raw["default_mirror"] = new_name
+                    atomic_write_json(target, raw_cfg, mode=0o600)
+                    return target
+            return save_config(config)
+
+        def _annotated_mirrors() -> List[Dict[str, Any]]:
+            rows: List[Dict[str, Any]] = []
+            for m in mirrors:
+                last_bps: Optional[float] = None
+                for meas in reversed(measurements):
+                    if (
+                        isinstance(meas, dict)
+                        and meas.get("mirror") == m["name"]
+                        and meas.get("ok") is True
+                        and meas.get("bps") is not None
+                    ):
+                        try:
+                            last_bps = float(meas["bps"])
+                        except (TypeError, ValueError):
+                            last_bps = None
+                        break
+                entry = mask_mirror_entry(m)
+                entry["default"] = (m["name"] == cur_default)
+                entry["last_bps"] = last_bps
+                entry["quarantined"] = mgr.is_quarantined(m["name"], state)
+                rows.append(entry)
+            return rows
+
+        if clear_flag:
+            saved_path = _persist_default("")
+            if json_output:
+                emit_json({
+                    "action": "default",
+                    "default_mirror": None,
+                    "auto_enabled": auto_enabled,
+                    "config_path": saved_path,
+                })
+            else:
+                info("Cleared default_mirror in config; downloads fall back to main server.")
+            return 0
+
+        if len(items) == 1:
+            chosen_name = items[0].strip()
+            target = next((m for m in mirrors if m["name"] == chosen_name), None)
+            if target is None:
+                avail = ", ".join(m["name"] for m in mirrors) or "(none)"
+                raise UsageError(
+                    f"Unknown mirror: {chosen_name!r}. Registered mirrors: {avail}"
+                )
+            if not target.get("enabled", True):
+                raise UsageError(
+                    f"Mirror {chosen_name!r} is disabled; enable it first with "
+                    f"'{PROG} mirror enable {chosen_name}'."
+                )
+            saved_path = _persist_default(chosen_name)
+            if json_output:
+                emit_json({
+                    "action": "default",
+                    "default_mirror": chosen_name,
+                    "auto_enabled": auto_enabled,
+                    "config_path": saved_path,
+                    "mirror": mask_mirror_entry(target),
+                })
+            else:
+                info(f"Set config default_mirror to {chosen_name!r} ({target['server_url']}).")
+                if auto_enabled:
+                    info("Note: mirror_selection.enabled is true; auto-switching stays active unless disabled.")
+            return 0
+
+        annotated = _annotated_mirrors()
+        if json_output:
+            emit_json({
+                "action": "default",
+                "default_mirror": cur_default or None,
+                "auto_enabled": auto_enabled,
+                "mirrors": annotated,
+            })
+            return 0
+
+        info(f"Default mirror in config: {cur_default or '(none - uses main server)'}")
+        if not annotated:
+            info(f"No mirrors registered. Add one with: {PROG} mirror add <name> <url> --username <user>")
+            return 0
+        info(f"Registered mirrors ({len(annotated)}):")
+        for idx, m in enumerate(annotated, start=1):
+            flags = []
+            if m["default"]:
+                flags.append("default")
+            if not m.get("enabled", True):
+                flags.append("disabled")
+            if m["quarantined"]:
+                flags.append("quarantined")
+            flag_str = f" [{', '.join(flags)}]" if flags else ""
+            mode_str = m.get("download_mode") or "inherit"
+            bps_str = f"{human_bytes(m['last_bps'])}/s" if m["last_bps"] is not None else "n/a"
+            info(f"  {idx}. {m['name']}: {m['server_url']} (mode={mode_str}, last_bps={bps_str}){flag_str}")
+
+        if sys.stdin.isatty():
+            try:
+                choice = input("Choose default mirror (number or name, 0 to clear, Enter to keep): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return 0
+            if not choice:
+                return 0
+            if choice == "0":
+                _persist_default("")
+                info("Cleared default_mirror in config.")
+                return 0
+            picked = None
+            if choice.isdigit():
+                pick_idx = int(choice) - 1
+                if 0 <= pick_idx < len(annotated):
+                    picked = annotated[pick_idx]
+            else:
+                picked = next((m for m in annotated if m["name"] == choice), None)
+            if picked is None:
+                raise UsageError(f"Invalid selection: {choice!r}")
+            if not picked.get("enabled", True):
+                raise UsageError(
+                    f"Mirror {picked['name']!r} is disabled; enable it first with "
+                    f"'{PROG} mirror enable {picked['name']}'."
+                )
+            _persist_default(picked["name"])
+            info(f"Set config default_mirror to {picked['name']!r} ({picked['server_url']}).")
+        else:
+            info(f"Use '{PROG} mirror default <name>' to set or '{PROG} mirror default --clear' to clear.")
+        return 0
+
     if action == "status":
         if items:
             raise UsageError(f"Usage: {PROG} mirror status")
@@ -7371,8 +7769,10 @@ def cmd_mirror(args: argparse.Namespace, config: Dict[str, Any],
                 )
             recent_switches.append(sw_copy)
 
+        default_mirror = str(mgr.settings.get("default_mirror") or "").strip() or None
         payload = {
             "enabled": bool(mgr.settings.get("enabled", False)),
+            "default_mirror": default_mirror,
             "current_slot": mgr.current_slot(),
             "active_mirror": state.get("active_mirror"),
             "pinned": state.get("pinned"),
@@ -7387,6 +7787,7 @@ def cmd_mirror(args: argparse.Namespace, config: Dict[str, Any],
             return 0
 
         info(f"Mirror selection: {'enabled' if payload['enabled'] else 'disabled'}")
+        info(f"Default mirror:   {payload['default_mirror'] or '(none)'}")
         info(f"Current slot:     {payload['current_slot']}")
         info(f"Active mirror:    {payload['active_mirror'] or '(none)'}")
         info(f"Pinned mirror:    {payload['pinned'] or '(auto)'}")
@@ -7765,7 +8166,7 @@ KNOWN_FLAGS = ALL_VALUE_FLAGS | {
     "--json", "--fix", "--once", "--notify", "--stats", "--rebuild",
     "--prune", "--check", "--sync", "--dedupe", "--reset-caps",
     "--include-specials", "--help", "-h", "--version", "-V",
-    "--no-mirror-switch", "--enabled", "--all",
+    "--no-mirror-switch", "--enabled", "--all", "--clear",
 }
 
 
@@ -8205,6 +8606,7 @@ Actions:
   enable NAME / disable NAME           Toggle a mirror
   set-mode NAME hls|direct             Set per-mirror download mode
   test [NAME ...] [--all] [--item ID]  Benchmark HLS and Direct throughput
+  default [--clear | NAME]             Show/choose config default_mirror (no auto-switch)
   set NAME                             Pin downloads to a mirror
   auto                                 Restore automatic mirror selection
   status                               Show slot, active/pinned mirror, profile, and quarantine
@@ -8215,7 +8617,7 @@ Actions:
         nargs="?",
         default="list",
         choices=["list", "add", "remove", "enable", "disable",
-                 "set-mode", "test", "set", "auto", "status"],
+                 "set-mode", "test", "default", "set", "auto", "status"],
         help="Mirror action (default: list)",
     )
     mirror_cmd.add_argument("items", nargs="*", help="Action arguments")
@@ -8228,6 +8630,8 @@ Actions:
                             help="Enable mirror when adding (default: enabled)")
     mirror_cmd.add_argument("--all", action="store_true",
                             help="Include disabled mirrors when testing")
+    mirror_cmd.add_argument("--clear", action="store_true",
+                            help="Clear config default_mirror when using 'mirror default'")
     mirror_cmd.add_argument("--item", help="Explicit probe item ID for 'mirror test'")
     add_json(mirror_cmd)
 

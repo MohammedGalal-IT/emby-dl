@@ -320,10 +320,13 @@ emby-dl mirror test --all --json
 # Manually set a mirror's download mode (explicit control)
 emby-dl mirror set-mode fast-mirror hls
 
-# Pin, unpin, inspect slot/quarantine state, or toggle mirrors
-emby-dl mirror set fast-mirror      # Pin downloads to one mirror
-emby-dl mirror auto                 # Restore automatic 2-hour slot selection
-emby-dl mirror status --json        # Slot, active/pinned mirror, hourly profile, quarantine
+# Pin, set config default, unpin, inspect slot/quarantine state, or toggle mirrors
+emby-dl mirror default               # Show mirrors and interactively choose default_mirror
+emby-dl mirror default fast-mirror   # Set mirror_selection.default_mirror in config.json (no auto-switch)
+emby-dl mirror default --clear       # Clear config default_mirror
+emby-dl mirror set fast-mirror       # Pin downloads to one mirror (state pin)
+emby-dl mirror auto                  # Clear state pin / restore automatic 2-hour slot selection
+emby-dl mirror status --json         # Slot, default/active/pinned mirror, hourly profile, quarantine
 emby-dl mirror list --json
 emby-dl mirror enable NAME | disable NAME | remove NAME
 

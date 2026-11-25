@@ -252,6 +252,7 @@ emby-dl mirror enable NAME
 emby-dl mirror disable NAME
 emby-dl mirror set-mode NAME hls|direct
 emby-dl mirror test [NAME ...] [--all] [--item ID] [--json]
+emby-dl mirror default [--clear | NAME] [--json]  # show/choose config default_mirror (no auto-switch)
 emby-dl mirror set NAME                           # pin downloads to NAME
 emby-dl mirror auto                               # restore automatic slot selection
 emby-dl mirror status [--json]

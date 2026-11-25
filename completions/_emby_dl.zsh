@@ -163,9 +163,10 @@ _emby_dl() {
                         '--priority[Tie-break priority (lower is preferred)]:priority:' \
                         '--enabled[Enable mirror when adding]' \
                         '--all[Include disabled mirrors when testing]' \
+                        '--clear[Clear config default_mirror]' \
                         '--item[Explicit probe item ID for mirror test]:id:' \
                         '--json[Machine-readable output]' \
-                        '1:action:(list add remove enable disable set-mode test set auto status)' \
+                        '1:action:(list add remove enable disable set-mode test default set auto status)' \
                         '*:args:'
                     ;;
             esac

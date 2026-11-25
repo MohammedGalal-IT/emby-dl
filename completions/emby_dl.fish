@@ -126,13 +126,14 @@ for c in emby_dl emby-dl
     complete -c $c -n "__fish_emby_dl_using_subcommand init" -l json
 
     # Options for mirror
-    complete -c $c -n "__fish_emby_dl_using_subcommand mirror" -a "list add remove enable disable set-mode test set auto status" -d "Mirror action"
+    complete -c $c -n "__fish_emby_dl_using_subcommand mirror" -a "list add remove enable disable set-mode test default set auto status" -d "Mirror action"
     complete -c $c -n "__fish_emby_dl_using_subcommand mirror" -l username -r -d "Username for mirror authentication"
     complete -c $c -n "__fish_emby_dl_using_subcommand mirror" -l token -r -d "API access token for mirror"
     complete -c $c -n "__fish_emby_dl_using_subcommand mirror" -l mode -r -a "hls direct" -d "Download mode"
     complete -c $c -n "__fish_emby_dl_using_subcommand mirror" -l priority -r -d "Tie-break priority (lower is preferred)"
     complete -c $c -n "__fish_emby_dl_using_subcommand mirror" -l enabled -d "Enable mirror when adding"
     complete -c $c -n "__fish_emby_dl_using_subcommand mirror" -l all -d "Include disabled mirrors when testing"
+    complete -c $c -n "__fish_emby_dl_using_subcommand mirror" -l clear -d "Clear config default_mirror"
     complete -c $c -n "__fish_emby_dl_using_subcommand mirror" -l item -r -d "Explicit probe item ID for mirror test"
     complete -c $c -n "__fish_emby_dl_using_subcommand mirror" -l json
 end

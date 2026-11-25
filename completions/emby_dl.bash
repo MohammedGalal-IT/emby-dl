@@ -97,8 +97,8 @@ _emby_dl_completions() {
             COMPREPLY=($(compgen -W "--server-url --username --password --json" -- "$cur"))
             ;;
         mirror)
-            local mirror_actions="list add remove enable disable set-mode test set auto status"
-            local mirror_opts="--username --token --mode --priority --enabled --all --item --json"
+            local mirror_actions="list add remove enable disable set-mode test default set auto status"
+            local mirror_opts="--username --token --mode --priority --enabled --all --clear --item --json"
             local m_action=""
             for ((i=cmd_index+1; i < cword; i++)); do
                 local w="${words[i]}"

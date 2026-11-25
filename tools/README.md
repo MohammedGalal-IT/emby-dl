@@ -876,9 +876,10 @@ the single `server_url` from `config.json` exactly as in v1.3.5.
 | `emby_dl mirror enable NAME` / `disable NAME` | Enable or disable a mirror without deleting it |
 | `emby_dl mirror set-mode NAME hls\|direct` | Explicitly set a mirror's `download_mode` (`hls` or `direct`) |
 | `emby_dl mirror test [NAME ...] [--all] [--item ID] [--json]` | Sequentially benchmark **both** `hls` and `direct` throughput for target mirrors (report-only; does **not** mutate `download_mode`) |
+| `emby_dl mirror default [--clear \| NAME] [--json]` | Show registered mirrors, set/choose `mirror_selection.default_mirror` in `config.json` (used without auto-switching; falls back to main `server_url` on error), or `--clear` |
 | `emby_dl mirror set NAME` | Pin all downloads to a specific enabled mirror |
 | `emby_dl mirror auto` | Clear the pin and restore automatic slot-based mirror selection |
-| `emby_dl mirror status [--json]` | Show current 2h slot, active/pinned mirror, hourly profile, recent measurements/switches, and quarantine map |
+| `emby_dl mirror status [--json]` | Show current 2h slot, default/active/pinned mirror, hourly profile, recent measurements/switches, and quarantine map |
 
 #### Files & schemas
 
@@ -895,7 +896,9 @@ the single `server_url` from `config.json` exactly as in v1.3.5.
 #### How slot selection, manual mode control & failover work
 
 1. **Override precedence:** `--mirror NAME` > `--no-mirror-switch` (uses management
-   server) > `pinned` (`mirror set NAME`) > automatic slot selection (when
+   server) > `pinned` (`mirror set NAME`) > `mirror_selection.default_mirror`
+   (when `mirror_selection.enabled` is `false`; falls back to management `server_url`
+   with a warning if down or failing) > automatic slot selection (when
    `mirror_selection.enabled` is `true`). `--mirror`, `--no-mirror-switch`, and
    `--source` are orthogonal: `--mirror` selects the **server**, while `--source`
    selects the per-item **MediaSource version** (`1`, `N`, `max`).
