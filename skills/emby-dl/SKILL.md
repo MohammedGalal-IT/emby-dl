@@ -23,7 +23,7 @@ This skill is a self-contained, definitive operational manual and institutional 
 ## 1. Tool Identity & GitHub Repository
 
 - **Project Name:** `emby-dl` (CLI commands: `emby-dl` and `emby_dl`)
-- **Current Version:** `1.3.5` (2026-11-21)
+- **Current Version:** `1.3.6` (2026-11-25)
 - **Official GitHub Repository:** **[https://github.com/MohammedGalal-IT/emby-dl](https://github.com/MohammedGalal-IT/emby-dl)**
 - **License:** MIT
 - **Architecture:** Pure Python 3.9+ standard library + `curl` + `ffmpeg` (zero third-party Python dependencies required).
@@ -185,26 +185,26 @@ Environment variables take precedence over configuration files (`CLI flags > ENV
 emby-dl init [--server-url URL] [--username USER] [--password PWD]
 
 # Dry run / pre-flight plan
-emby-dl plan "Series Name" [spec] [--series-id ID] [--source 1|N|max] [--json]
+emby-dl plan "Series Name" [spec] [--series-id ID] [--source 1|N|max] [--mirror NAME] [--no-mirror-switch] [--json]
 emby-dl plan --series-id ID [spec] [--json]       # ID-only; bare specs are specs
 emby-dl plan -f queue.txt [--json]
 
 # Download episodes (subcommand optional: bare series name defaults to download)
-emby-dl download "Series Name" [spec] [--series-id ID] [--source 1|N|max] [--json]
+emby-dl download "Series Name" [spec] [--series-id ID] [--source 1|N|max] [--mirror NAME] [--no-mirror-switch] [--json]
 emby-dl download --series-id ID [spec] [--json]
 emby-dl download -f queue.txt [--notify] [--json]
-emby-dl "Series Name" [spec] [--series-id ID] [--source 1|N|max] [--json]
+emby-dl "Series Name" [spec] [--series-id ID] [--source 1|N|max] [--mirror NAME] [--no-mirror-switch] [--json]
 emby-dl 267519 S1 E24 [--json]                    # numeric/GUID positional ID
 
 # Multi-series queue execution and management
-emby-dl queue "Show A" "Show B" "Show C" [--json]
+emby-dl queue "Show A" "Show B" "Show C" [--mirror NAME] [--no-mirror-switch] [--json]
 emby-dl queue "Show A" S1 ';' "Show B" all [--json]
 emby-dl queue -f queue.txt [--notify] [--json]
 emby-dl queue add "Show A" S1 [--series-id ID] [--source 1|N|max]
 emby-dl queue add --series-id ID [spec]           # stores canonical server name
 emby-dl queue list [--json]
-emby-dl queue run [--notify] [--progress auto|plain|json|none]
-emby-dl queue plan [-f queue.txt] [--json]
+emby-dl queue run [--notify] [--progress auto|plain|json|none] [--mirror NAME] [--no-mirror-switch]
+emby-dl queue plan [-f queue.txt] [--mirror NAME] [--no-mirror-switch] [--json]
 emby-dl queue plan --series-id ID [spec] [--json]
 emby-dl queue remove <index>
 emby-dl queue clear
@@ -217,7 +217,7 @@ emby-dl verify ["Series Name"] [--series-id ID] [--fix] [--json]
 emby-dl verify --series-id ID [--fix] [--json]    # checks only that series
 
 # Poll for new / missing episodes periodically
-emby-dl watch "Series Name" [spec] [--interval 600] [--once] [--json]
+emby-dl watch "Series Name" [spec] [--interval 600] [--once] [--mirror NAME] [--no-mirror-switch] [--json]
 emby-dl watch --series-id ID [--interval 600] [--once] [--json]
 
 # Dataset maintenance (Schema v3)
@@ -243,6 +243,18 @@ emby-dl config [--json]
 # Series-name cache management (v1.3.5)
 emby-dl cache list [--json]                       # show cached name → ID entries
 emby-dl cache clear [--json]                      # remove the cache file only
+
+# Mirror management & benchmarking (v1.3.6)
+emby-dl mirror list [--json]
+emby-dl mirror add NAME URL --username USER [--token TOKEN] [--mode hls|direct] [--priority N] [--enabled]
+emby-dl mirror remove NAME
+emby-dl mirror enable NAME
+emby-dl mirror disable NAME
+emby-dl mirror set-mode NAME hls|direct
+emby-dl mirror test [NAME ...] [--all] [--item ID] [--json]
+emby-dl mirror set NAME                           # pin downloads to NAME
+emby-dl mirror auto                               # restore automatic slot selection
+emby-dl mirror status [--json]
 ```
 
 ---
@@ -269,6 +281,7 @@ When episodes have multiple formats or qualities:
 - `--source <N>`: 1-based index of available media source version (e.g. `2`, `3`).
 - `--source max`: Highest bitrate / largest file size version.
 - If a different source is requested for an already-downloaded episode, `plan` marks it `source_changed` (`SRC`) and retrieves the new version.
+- `--source` selects *which MediaSource version* of an episode to download; it is distinct from `--mirror NAME` / `--no-mirror-switch`, which select *which Emby server/mirror* serves the run.
 
 ---
 
@@ -404,6 +417,7 @@ These facts are verified against Emby Server 4.9.x on Windows (host: **المل�
 6. **Dataset Schema v3 Architecture:**
    - `<downloads>/downloaded_dataset.json` is the single authoritative commit point.
    - Per-series `<downloads>/<Series>/downloaded_dataset.json` are derived views.
+   - Entries include additive mirror provenance fields (`mirror`, `mirror_url`, `measured_bps`) without changing the `(series_id or normalized series_name, season_number, episode_number)` deduplication key.
    - If per-series datasets ever drift, run:
      ```bash
      emby-dl dataset --sync
@@ -412,6 +426,13 @@ These facts are verified against Emby Server 4.9.x on Windows (host: **المل�
      ```bash
      emby-dl dataset --check
      ```
+
+7. **Opt-In Multi-Mirror Selection & Benchmarking (v1.3.6):**
+   - **Files:** `<config_dir>/mirrors.json` (`0600`) stores registered mirrors (`name`, `server_url`, `username`, `access_token`, `user_id`, `server_id`, `enabled`, `priority`, `download_mode`). `<downloads>/mirror_state.json` (`0600`) stores `pinned`, `last_slot`, `active_mirror`, `measurements`, `switches`, and `quarantine`.
+   - **Default off:** `mirror_selection.enabled` defaults to `false`; when disabled or `mirrors.json` is absent (without `--mirror`), behavior matches v1.3.5.
+   - **Wall-clock 2h slots:** Slots align to fixed 2-hour clock boundaries (`00:00`, `02:00`, ..., `22:00`). Within a slot, runs reuse `active_mirror` without re-probing. On a new slot, enabled unquarantined mirrors are probed sequentially in their effective `download_mode`, switching only if a faster candidate beats the current mirror by >`switch_threshold_percent` (`20%`). `plan` / `queue plan` remain strictly read-only.
+   - **Manual mode control vs `mirror test`:** `emby-dl mirror test` benchmarks both `hls` and `direct` throughput for reporting only and never mutates `download_mode`. Change a mirror's mode explicitly via `emby-dl mirror set-mode NAME hls|direct`.
+   - **Quarantine & failover:** If an auto-selected mirror fails, it is quarantined for `quarantine_minutes` (`30`) and the episode retries fresh on another mirror (up to `mirror_max_retries: 2`, then management server fallback) without splicing `.part`/`.hls` partials across mirrors.
 
 ---
 
@@ -445,6 +466,16 @@ These facts are verified against Emby Server 4.9.x on Windows (host: **المل�
 | `notifications.telegram_bot_token` / `telegram_chat_id` | `""` | enables the two-way bot |
 | `notifications.notify_on_start` / `notify_on_complete` / `notify_on_failure` | `false` / `true` / `true` | alert triggers |
 | `notifications.stall_alert_seconds` | `300` | stall alert threshold |
+| `mirror_selection.enabled` | `false` | opt-in automatic slot-based mirror selection |
+| `mirror_selection.interval_hours` | `2` | wall-clock slot length in hours |
+| `mirror_selection.switch_threshold_percent` | `20` | min speed gain (%) required to switch active mirror |
+| `mirror_selection.quarantine_minutes` | `30` | quarantine duration for a failing mirror |
+| `mirror_selection.mirror_max_retries` | `2` | fresh cross-mirror failovers per episode |
+| `mirror_selection.history_days` | `30` | measurement/switch retention window in `mirror_state.json` |
+| `mirror_selection.probe_bytes` | `4194304` | byte budget per benchmark probe sample (4 MiB) |
+| `mirror_selection.probe_samples` | `3` | probe samples per mode (median used) |
+| `mirror_selection.probe_timeout_seconds` | `60` | timeout per probe sample |
+| `mirror_selection.probe_item_id` | `""` | optional explicit item ID for probing |
 
 **Config file permissions & secrecy:** `config.json` is local-only and gitignored; never commit it because it holds the Emby token and Telegram bot token. Create it with `emby-dl init`/`login` at `~/.config/emby_dl/config.json` (Linux/macOS) or `%APPDATA%\emby_dl\config.json` (Windows), and keep it mode `600` on POSIX. `doctor` fails its `config_permissions` check otherwise.
 
@@ -478,4 +509,4 @@ These facts are verified against Emby Server 4.9.x on Windows (host: **المل�
 
 ---
 
-*Last updated: Sat 2026-11-21 | Tool version: emby_dl 1.3.5*
+*Last updated: Wed 2026-11-25 | Tool version: emby_dl 1.3.6*

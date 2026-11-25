@@ -11,14 +11,16 @@ Read this together with [`tools/README.md`](../tools/README.md) (the concise too
 reference) and [`SKILL.md`](../SKILL.md) (the autonomous agent operational skill).
 This document is the "why" behind every "what".
 
-> **Current tool version:** `emby_dl 1.3.5` (2026-11-21). Adds official multi-series
-> queue management (`emby-dl queue`), persistent queue storage, text-file batch queues (`-f`),
-> Smart Series Resolution Cache (`SeriesCache` with 0.02s lookups), multi-level failure
-> rescheduling (per-file retries, intra-series queue re-ordering, queue sweep pass),
-> resilient HLS streaming mode with two-stage lossless MP4 remuxing (timestamp defect repair),
-> `-nostdin` terminal hang protection, interactive Telegram bot (`/status`, `/queue`, `/help`, `/ping`),
-> real-time ETA calculation, and dataset v3 integration. Over 269 episodes and 147+ GiB
-> downloaded and verified end-to-end.
+> **Current tool version:** `emby_dl 1.3.6` (2026-11-25). Adds opt-in multi-mirror
+> selection, HLS/Direct benchmarking (`emby-dl mirror`), wall-clock 2h slot scheduling,
+> and quarantine failover on top of official multi-series queue management (`emby-dl queue`),
+> persistent queue storage, text-file batch queues (`-f`), Smart Series Resolution Cache
+> (`SeriesCache` with 0.02s lookups), multi-level failure rescheduling (per-file retries,
+> intra-series queue re-ordering, queue sweep pass), resilient HLS streaming mode with
+> two-stage lossless MP4 remuxing (timestamp defect repair), `-nostdin` terminal hang
+> protection, interactive Telegram bot (`/status`, `/queue`, `/help`, `/ping`), real-time
+> ETA calculation, and dataset v3 integration. Over 269 episodes and 147+ GiB downloaded
+> and verified end-to-end.
 
 ---
 
@@ -286,7 +288,16 @@ When `notifications.telegram_bot_token` and `telegram_chat_id` are configured:
 
 - Central dataset: `<downloads>/downloaded_dataset.json` (Schema v3).
 - Every completed episode records `series_id`, `season_number`, `episode_number`, `size_bytes`, `media_source_id`, `attempts`, and `duration_minutes`.
+- Entries downloaded via a mirror also record additive provenance fields `mirror`, `mirror_url`, and `measured_bps` without altering the `(series_id or normalized series_name, season_number, episode_number)` deduplication key.
 - In-flight skips check disk existence + dataset record. Resuming a queue of 195 episodes evaluates 195 checks in <1 second and proceeds directly to the first incomplete item.
+
+### 8a. Opt-In Multi-Mirror Selection & Slot Architecture
+
+- **Registry & state:** `<config_dir>/mirrors.json` (`0600`) stores mirror definitions (`name`, `server_url`, `username`, `access_token`, `user_id`, `server_id`, `enabled`, `priority`, `download_mode`). `<downloads>/mirror_state.json` (`0600`) stores `pinned`, `last_slot`, `active_mirror`, `measurements`, `switches`, and `quarantine` (pruned by `history_days`, default `30`).
+- **Opt-in by default:** `config.json` `"mirror_selection"` defaults to `enabled: false`, `interval_hours: 2`, `switch_threshold_percent: 20`, `quarantine_minutes: 30`, `mirror_max_retries: 2`, `history_days: 30`, `probe_bytes: 4194304`, `probe_samples: 3`, `probe_timeout_seconds: 60`, `probe_item_id: ""`. When disabled or when `mirrors.json` is absent (and `--mirror` is not passed), behavior matches v1.3.5.
+- **Wall-clock 2h slot selection:** Slots align to local 2-hour clock boundaries (`00:00`, `02:00`, ..., `22:00`). Within a slot, runs reuse `active_mirror` without re-probing. On a new slot, eligible mirrors are probed sequentially in their configured mode; switching away from the previous `active_mirror` requires exceeding it by more than `switch_threshold_percent` (`20%`). `plan` / `queue plan` remain strictly read-only.
+- **Manual mode control vs `mirror test`:** `mirror test [NAME ...] [--all] [--item ID] [--json]` benchmarks both `hls` and `direct` for reporting only and never overwrites `download_mode`. Use `mirror set-mode NAME hls|direct` for explicit mode changes.
+- **CLI flags & quarantine failover:** `download`, `plan`, `queue`, and `watch` accept `--mirror NAME` and `--no-mirror-switch` (orthogonal to `--source 1|N|max`, which selects per-item MediaSource versions). During auto-selected runs, failed episodes quarantine the mirror for `quarantine_minutes` and retry fresh on another mirror (up to `mirror_max_retries`, then management server fallback) without splicing partial `.part`/`.hls` files across mirrors.
 
 ---
 
@@ -314,6 +325,14 @@ When `notifications.telegram_bot_token` and `telegram_chat_id` are configured:
 ---
 
 ## 10. Change log
+
+### v1.3.6 — 2026-11-25 (Opt-in multi-mirror selection, benchmarking & failover)
+
+- **Opt-in mirror registry & state:** Added `<config_dir>/mirrors.json` (`0600`) and `<downloads>/mirror_state.json` (`0600`), plus the `mirror_selection` config block (`enabled: false` default).
+- **`mirror` CLI subcommand:** Added `mirror list|add|remove|enable|disable|set-mode|test|set|auto|status`. `mirror test` benchmarks both `hls` and `direct` throughput for reporting only; `mirror set-mode` provides explicit manual mode control.
+- **Wall-clock 2h slot selection & hysteresis:** Automatic selection probes sequentially on new 2-hour boundaries (`00:00`, `02:00`, ...), preserves the active mirror within a slot, and switches only when a challenger beats the active mirror by more than `switch_threshold_percent` (`20%`).
+- **Execution integration & quarantine failover:** Added `--mirror NAME` and `--no-mirror-switch` to `download`, `plan`, `queue`, and `watch` (distinct from `--source`). Failed auto-selected transfers quarantine the failing mirror and retry fresh on fallback mirrors without cross-mirror partial splicing.
+- **Dataset provenance:** Entries record `mirror`, `mirror_url`, and `measured_bps` without changing the episode deduplication key.
 
 ### v1.3.5 — 2026-11-21 (Complete `--series-id` selector & cache hardening)
 
@@ -383,4 +402,4 @@ Addresses the still-valid findings in the two 2026-11-14 `--series-id` reports.
 
 ---
 
-*Last verified: Sat 2026-11-21 (server 4.9.3.0, tool 1.3.5). Verified across 269 episodes and 147+ GiB.*
+*Last verified: Wed 2026-11-25 (server 4.9.3.0, tool 1.3.6). Verified across 269 episodes and 147+ GiB.*

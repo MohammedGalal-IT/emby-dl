@@ -13,10 +13,12 @@ _emby_dl() {
         'search:Search for series'
         'list:List seasons and episode counts'
         'config:Show configuration (secrets hidden)'
+        'cache:Inspect or clear the series-name cache'
         'auth:Check server and token health'
         'login:Authenticate and store a fresh token'
         'doctor:Diagnose config, server, tools and dataset'
         'init:Initialize configuration and default downloads directory'
+        'mirror:Manage download mirrors and benchmark throughput'
     )
 
     _arguments -C \
@@ -36,12 +38,17 @@ _emby_dl() {
             case $words[1] in
                 download)
                     _arguments \
+                        '--file[Download multiple series from a queue file]:file:_files' \
+                        '-f[Download multiple series from a queue file]:file:_files' \
+                        '--series[Additional series to queue for download]:series:' \
                         '--series-id[Target specific series ID]:id:' \
                         '--source[Media source index or max]:source:(1 2 3 max)' \
                         '--include-specials[Include season 0 / specials with all]' \
                         '--progress[Progress format]:mode:(auto plain json none)' \
                         '--notify[Desktop notification when done]' \
                         '--webhook[POST completion webhook]:url:' \
+                        '--mirror[Use a specific configured mirror]:mirror:' \
+                        '--no-mirror-switch[Bypass mirror selection and use management server]' \
                         '--json[Machine-readable output]' \
                         '*:args:'
                     ;;
@@ -55,15 +62,22 @@ _emby_dl() {
                         '--progress[Progress format]:mode:(auto plain json none)' \
                         '--notify[Desktop notification when done]' \
                         '--webhook[POST completion webhook]:url:' \
+                        '--mirror[Use a specific configured mirror]:mirror:' \
+                        '--no-mirror-switch[Bypass mirror selection and use management server]' \
                         '--json[Machine-readable output]' \
                         '1:action:(add list run clear remove plan)' \
                         '*:args:'
                     ;;
                 plan)
                     _arguments \
+                        '--file[Plan multiple series from a queue file]:file:_files' \
+                        '-f[Plan multiple series from a queue file]:file:_files' \
+                        '--series[Additional series to queue for planning]:series:' \
                         '--series-id[Target specific series ID]:id:' \
                         '--source[Media source index or max]:source:(1 2 3 max)' \
                         '--include-specials[Include season 0 / specials with all]' \
+                        '--mirror[Use a specific configured mirror]:mirror:' \
+                        '--no-mirror-switch[Bypass mirror selection and use management server]' \
                         '--json[Machine-readable output]' \
                         '*:args:'
                     ;;
@@ -85,6 +99,8 @@ _emby_dl() {
                         '--notify[Desktop notification]' \
                         '--webhook[POST completion webhook]:url:' \
                         '--progress[Progress format]:mode:(auto plain json none)' \
+                        '--mirror[Use a specific configured mirror]:mirror:' \
+                        '--no-mirror-switch[Bypass mirror selection and use management server]' \
                         '--json[Machine-readable output]' \
                         '*:args:'
                     ;;
@@ -127,12 +143,30 @@ _emby_dl() {
                         '--password[Password]:pwd:' \
                         '--json[Machine-readable output]'
                     ;;
+                cache)
+                    _arguments \
+                        '--json[Machine-readable output]' \
+                        '1:action:(list clear)'
+                    ;;
                 init)
                     _arguments \
                         '--server-url[Emby server URL]:url:' \
                         '--username[Username]:name:' \
                         '--password[Password]:pwd:' \
                         '--json[Machine-readable output]'
+                    ;;
+                mirror)
+                    _arguments \
+                        '--username[Username for mirror authentication]:user:' \
+                        '--token[API access token for mirror]:token:' \
+                        '--mode[Download mode]:mode:(hls direct)' \
+                        '--priority[Tie-break priority (lower is preferred)]:priority:' \
+                        '--enabled[Enable mirror when adding]' \
+                        '--all[Include disabled mirrors when testing]' \
+                        '--item[Explicit probe item ID for mirror test]:id:' \
+                        '--json[Machine-readable output]' \
+                        '1:action:(list add remove enable disable set-mode test set auto status)' \
+                        '*:args:'
                     ;;
             esac
             ;;

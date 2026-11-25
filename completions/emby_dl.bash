@@ -3,10 +3,11 @@ _emby_dl_completions() {
     local cur prev words cword
     _init_completion || return
 
-    local commands="download queue plan status verify watch dataset search list config auth login doctor init"
+    local commands="download queue plan status verify watch dataset search list config cache auth login doctor init mirror"
     local global_opts="--config -c --downloads-dir --json --version -h --help"
 
     local cmd=""
+    local cmd_index=0
     local i
     for ((i=1; i < cword; i++)); do
         local word="${words[i]}"
@@ -14,6 +15,7 @@ _emby_dl_completions() {
             case " $commands " in
                 *" $word "*)
                     cmd="$word"
+                    cmd_index=$i
                     break
                     ;;
             esac
@@ -42,17 +44,21 @@ _emby_dl_completions() {
             COMPREPLY=($(compgen -W "1 2 3 max" -- "$cur"))
             return 0
             ;;
+        --mode)
+            COMPREPLY=($(compgen -W "hls direct" -- "$cur"))
+            return 0
+            ;;
     esac
 
     case "$cmd" in
         download)
-            COMPREPLY=($(compgen -W "--file -f --series --series-id --source --include-specials --progress --notify --webhook --json" -- "$cur"))
+            COMPREPLY=($(compgen -W "--file -f --series --series-id --source --include-specials --progress --notify --webhook --mirror --no-mirror-switch --json" -- "$cur"))
             ;;
         queue)
-            COMPREPLY=($(compgen -W "add list run clear remove plan --file -f --series-id --source --include-specials --progress --notify --webhook --json" -- "$cur"))
+            COMPREPLY=($(compgen -W "add list run clear remove plan --file -f --series-id --source --include-specials --progress --notify --webhook --mirror --no-mirror-switch --json" -- "$cur"))
             ;;
         plan)
-            COMPREPLY=($(compgen -W "--file -f --series --series-id --source --include-specials --json" -- "$cur"))
+            COMPREPLY=($(compgen -W "--file -f --series --series-id --source --include-specials --mirror --no-mirror-switch --json" -- "$cur"))
             ;;
         status)
             COMPREPLY=($(compgen -W "--json" -- "$cur"))
@@ -61,7 +67,7 @@ _emby_dl_completions() {
             COMPREPLY=($(compgen -W "--series-id --fix --progress --json" -- "$cur"))
             ;;
         watch)
-            COMPREPLY=($(compgen -W "--series-id --source --include-specials --interval --once --notify --webhook --progress --json" -- "$cur"))
+            COMPREPLY=($(compgen -W "--series-id --source --include-specials --interval --once --notify --webhook --progress --mirror --no-mirror-switch --json" -- "$cur"))
             ;;
         dataset)
             COMPREPLY=($(compgen -W "--stats --rebuild --prune --check --sync --dedupe --json" -- "$cur"))
@@ -75,6 +81,9 @@ _emby_dl_completions() {
         config)
             COMPREPLY=($(compgen -W "--json" -- "$cur"))
             ;;
+        cache)
+            COMPREPLY=($(compgen -W "list clear --json" -- "$cur"))
+            ;;
         auth)
             COMPREPLY=($(compgen -W "--reset-caps --json" -- "$cur"))
             ;;
@@ -86,6 +95,29 @@ _emby_dl_completions() {
             ;;
         init)
             COMPREPLY=($(compgen -W "--server-url --username --password --json" -- "$cur"))
+            ;;
+        mirror)
+            local mirror_actions="list add remove enable disable set-mode test set auto status"
+            local mirror_opts="--username --token --mode --priority --enabled --all --item --json"
+            local m_action=""
+            for ((i=cmd_index+1; i < cword; i++)); do
+                local w="${words[i]}"
+                if [[ "$w" != -* ]]; then
+                    case " $mirror_actions " in
+                        *" $w "*)
+                            m_action="$w"
+                            break
+                            ;;
+                    esac
+                fi
+            done
+            if [[ -z "$m_action" && "$cur" != -* ]]; then
+                COMPREPLY=($(compgen -W "$mirror_actions" -- "$cur"))
+            elif [[ "$m_action" == "set-mode" && "$cur" != -* ]]; then
+                COMPREPLY=($(compgen -W "hls direct $mirror_opts" -- "$cur"))
+            else
+                COMPREPLY=($(compgen -W "$mirror_opts" -- "$cur"))
+            fi
             ;;
     esac
 }

@@ -116,6 +116,18 @@ it is `%APPDATA%\emby_dl\config.json`. Copy `config.example.json` there or run
     "notify_on_complete": true,
     "notify_on_failure": true,
     "stall_alert_seconds": 300
+  },
+  "mirror_selection": {
+    "enabled": false,
+    "interval_hours": 2,
+    "switch_threshold_percent": 20,
+    "quarantine_minutes": 30,
+    "mirror_max_retries": 2,
+    "history_days": 30,
+    "probe_bytes": 4194304,
+    "probe_samples": 3,
+    "probe_timeout_seconds": 60,
+    "probe_item_id": ""
   }
 }
 ```
@@ -183,6 +195,24 @@ Telegram is supported both via webhook and via native bot integration (`telegram
 
 `--notify` enables desktop notifications for one run. `--webhook URL` overrides the
 webhook for one run. Neither changes the config file.
+
+#### Mirror selection settings (`mirror_selection`)
+
+Mirror selection is **opt-in**: by default `mirror_selection.enabled` is `false`, so
+behavior is identical to v1.3.5 unless you enable it or pass `--mirror NAME`.
+
+| Key | Default | Meaning |
+|---|---:|---|
+| `enabled` | `false` | enable automatic slot-based mirror selection when `mirrors.json` has mirrors |
+| `interval_hours` | `2` | wall-clock slot length in hours (`00:00`, `02:00`, ..., `22:00` local time) |
+| `switch_threshold_percent` | `20` | minimum speed advantage required to switch away from the current active mirror |
+| `quarantine_minutes` | `30` | how long a failing mirror is quarantined from auto selection |
+| `mirror_max_retries` | `2` | fresh cross-mirror failover attempts per episode before falling back |
+| `history_days` | `30` | retention window for `measurements` and `switches` in `mirror_state.json` |
+| `probe_bytes` | `4194304` | byte budget (4 MiB) per benchmark sample |
+| `probe_samples` | `3` | samples per mode probe (median throughput is used) |
+| `probe_timeout_seconds` | `60` | timeout per probe sample |
+| `probe_item_id` | `""` | optional explicit item ID to probe; empty = auto-discover across mirrors |
 
 ### 1.2a Switching download modes (`direct` ↔ `hls`)
 
@@ -293,6 +323,7 @@ Manual fallback: log into the Emby web UI → DevTools → Application → Local
 | `list` | seasons and episode counts |
 | `config` | show active config with secrets masked |
 | `cache` | `list` cached name→ID entries or `clear` the series cache file |
+| `mirror` | manage mirrors (`list`, `add`, `remove`, `enable`, `disable`, `set-mode`), benchmark (`test`), pin (`set`/`auto`), and inspect `status` |
 | `auth` | check server and token health (`--reset-caps` clears cached capabilities) |
 | `login` | authenticate and store a token |
 
@@ -301,7 +332,8 @@ after the subcommand and are hoisted to the front. Any subcommand option may als
 appear before, between or after positionals: `plan "Show" --series-id 1 S2` and
 `plan --series-id 1 "Show" S2` are equivalent. `--series-id` belongs to the
 selection commands (`download`, `plan`, `queue`, `list`, `verify`, `watch`).
-`--source` belongs to `download`, `plan`, `queue`, and `watch`.
+`--source` (per-item MediaSource selection: `1`, `N`, `max`) belongs to `download`, `plan`, `queue`, and `watch`.
+`--mirror NAME` (use a specific mirror) and `--no-mirror-switch` (bypass mirror selection and use the management server) also belong to `download`, `plan`, `queue`, and `watch`, and are distinct from `--source`.
 `--include-specials` belongs to `download`, `plan`, `queue`, and `watch` when using `all`.
 `-f` / `--file` belongs to `download`, `plan`, and `queue`.
 
@@ -826,6 +858,71 @@ tools/emby_dl watch "في السابعة عشر" --once --json
   before each file. Insufficient space exits **6**; nothing is recorded.
 - Only one curl connection exists at any moment in direct mode.
 
+### 3.15 Mirror selection & benchmarking (`mirror`)
+
+When you have multiple Emby servers/mirrors serving the same content, `emby-dl` can
+benchmark them, track per-slot throughput, and route downloads to the fastest healthy
+mirror. The feature is **opt-in**: if `mirrors.json` does not exist or
+`mirror_selection.enabled` is `false` (and `--mirror` is not passed), `emby-dl` uses
+the single `server_url` from `config.json` exactly as in v1.3.5.
+
+#### `mirror` subcommands
+
+| Command | Purpose |
+|---|---|
+| `emby_dl mirror list [--json]` | List configured mirrors with mode, priority, last throughput, active/pinned/disabled/quarantined flags |
+| `emby_dl mirror add NAME URL --username USER [--token TOKEN] [--mode hls\|direct] [--priority N] [--enabled]` | Register a mirror in `<config_dir>/mirrors.json` (mode `0600`); authenticates automatically if `--token` is omitted |
+| `emby_dl mirror remove NAME` | Remove a mirror from `mirrors.json` (refuses to remove the last remaining mirror) and clean up state references |
+| `emby_dl mirror enable NAME` / `disable NAME` | Enable or disable a mirror without deleting it |
+| `emby_dl mirror set-mode NAME hls\|direct` | Explicitly set a mirror's `download_mode` (`hls` or `direct`) |
+| `emby_dl mirror test [NAME ...] [--all] [--item ID] [--json]` | Sequentially benchmark **both** `hls` and `direct` throughput for target mirrors (report-only; does **not** mutate `download_mode`) |
+| `emby_dl mirror set NAME` | Pin all downloads to a specific enabled mirror |
+| `emby_dl mirror auto` | Clear the pin and restore automatic slot-based mirror selection |
+| `emby_dl mirror status [--json]` | Show current 2h slot, active/pinned mirror, hourly profile, recent measurements/switches, and quarantine map |
+
+#### Files & schemas
+
+- **`<config_dir>/mirrors.json`** (mode `0600`): stores registered mirrors under
+  `{"version": 1, "mirrors": [...]}`. Each entry holds `name`, `server_url`,
+  `username`, `access_token`, `user_id`, `server_id`, `enabled`, `priority` (lower
+  breaks ties, default `100`), and `download_mode` (`""` inherits
+  `download_settings.download_mode`).
+- **`<downloads_dir>/mirror_state.json`** (mode `0600`): stores runtime state:
+  `pinned`, `last_slot`, `active_mirror`, `measurements`, `switches`, and
+  `quarantine`. Old `measurements` and `switches` are pruned after `history_days`
+  (default `30`).
+
+#### How slot selection, manual mode control & failover work
+
+1. **Override precedence:** `--mirror NAME` > `--no-mirror-switch` (uses management
+   server) > `pinned` (`mirror set NAME`) > automatic slot selection (when
+   `mirror_selection.enabled` is `true`). `--mirror`, `--no-mirror-switch`, and
+   `--source` are orthogonal: `--mirror` selects the **server**, while `--source`
+   selects the per-item **MediaSource version** (`1`, `N`, `max`).
+2. **Wall-clock 2-hour slots:** Slots align to fixed local-time boundaries
+   (`00:00`, `02:00`, `04:00`, ..., `22:00` when `interval_hours=2`). Within the same
+   slot, `download`, `queue`, and `watch` reuse `active_mirror` without re-probing.
+3. **Slot probe & hysteresis:** When entering a new slot, eligible (enabled,
+   unquarantined) mirrors are probed **sequentially** using each mirror's effective
+   `download_mode`. To switch away from the previous `active_mirror`, the fastest
+   mirror must exceed it by more than `switch_threshold_percent` (default `20%`);
+   otherwise the current mirror stays active to avoid flapping. Ties break by lower
+   `priority`, then mirror `name`.
+4. **Manual mode control vs `mirror test` reporting:** `mirror test` probes both
+   `hls` and `direct` sequentially and prints a side-by-side table (plus JSON) so you
+   can compare them, but it **never** changes `download_mode` automatically. Use
+   `mirror set-mode NAME hls|direct` when you want to change a mirror's mode.
+5. **Read-only `plan`:** `plan` and `queue plan` never probe mirrors or write
+   `mirror_state.json`; they display an advisory mirror line from CLI flags, pin, or
+   cached slot state.
+6. **Quarantine & fresh cross-mirror failover:** If an episode fails on an
+   auto-selected mirror, that mirror is quarantined for `quarantine_minutes` (`30`)
+   and the episode retries fresh on the next eligible mirror (up to
+   `mirror_max_retries: 2`, then management server fallback). Partial `.part` or `.hls`
+   artifacts are never spliced across different mirrors. If all probes fail at slot
+   start, selection falls back via hourly profile → last known-good mirror → management
+   server.
+
 ---
 
 ## 4. Inspecting and maintaining datasets
@@ -834,6 +931,8 @@ tools/emby_dl watch "في السابعة عشر" --once --json
 
 | File | Role |
 |---|---|
+| `<config_dir>/mirrors.json` | registered download mirrors and credentials (mode `0600`) |
+| `<downloads>/mirror_state.json` | mirror slot, pin, throughput history, switches, and quarantine (mode `0600`) |
 | `<downloads>/downloaded_dataset.json` | central index, schema v3 (authoritative commit point) |
 | `<downloads>/<Series>/downloaded_dataset.json` | per-series derived copy |
 | `<downloads>/.emby_dl.lock` | machine-wide download lock |
@@ -869,16 +968,21 @@ Schema v3 keys by `series_id` and records exact byte size, season/episode IDs, s
       "size_mb": 559,
       "container": "mkv",
       "attempts": 1,
-      "tool_version": "1.3.5",
+      "tool_version": "1.3.6",
       "duration_minutes": 0.42,
-      "downloaded_at": "2026-11-06 10:13"
+      "downloaded_at": "2026-11-06 10:13",
+      "mirror": "fast-mirror",
+      "mirror_url": "http://mirror1.example.com:8096",
+      "measured_bps": 4200000.0
     }
   ]
 }
 ```
 
 Writes are atomic (temp file + rename). Central dataset is the single atomic commit point;
-legacy v1 and v2 datasets are upgraded on read.
+legacy v1 and v2 datasets are upgraded on read. Dataset entries also record `mirror`,
+`mirror_url`, and `measured_bps` (when downloaded through a mirror) without changing the
+`(series_id or normalized series_name, season_number, episode_number)` deduplication key.
 
 ### 4.2 Dataset commands
 
@@ -1081,8 +1185,10 @@ tests/
 └── test_emby_dl.py            # fake-server end-to-end tests
 
 config.json                    # token + settings (chmod 600)
+mirrors.json                   # registered mirrors + tokens (chmod 600, in config dir)
 downloads/
 ├── downloaded_dataset.json    # central dataset (v3)
+├── mirror_state.json          # mirror slot/history/quarantine state (chmod 600)
 ├── .emby_dl.lock              # machine-wide lock
 ├── .emby_dl_state.json        # live progress for `status`
 ├── .emby_series_cache.json    # series name → ID cache

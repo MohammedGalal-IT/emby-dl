@@ -79,7 +79,7 @@ try:
 except ImportError:
     msvcrt = None
 
-VERSION = "1.3.5"
+VERSION = "1.3.6"
 PROG = "emby_dl"
 SCHEMA_VERSION = 3
 

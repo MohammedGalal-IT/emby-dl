@@ -27,6 +27,7 @@
 - **Smart Series Resolution Cache:** Caches validated title→ID mappings locally (inspect with `cache list`, clear with `cache clear`), enabling instant 0.02-second lookups that bypass slow full-library searches and eliminate server search timeouts.
 - **Multi-Series Queue & Failure Rescheduling:** Download multiple series in one command, from a queue file (`-f`), or via persistent queues (`add/list/run`). Failed episodes are automatically rescheduled to the end of the queue.
 - **Universal `--series-id` Support:** A complete selector (no name needed) everywhere — single downloads, planning, queue files, persistent queue, watch, verify, list. Bare specs after the ID parse as specs; numeric/GUID positional IDs work when the server confirms them.
+- **Opt-In Mirror Selection & Benchmarking (`mirror`):** Register multiple Emby mirrors in `mirrors.json`, benchmark `hls` and `direct` speeds with `mirror test`, and let `emby-dl` pick the fastest mirror per 2-hour wall-clock slot with automatic quarantine and failover.
 - **Interactive Telegram Bot:** Two-way bot commands (`/status`, `/queue`, `/help`, `/ping`), live remaining time (`ETA`), and accurate queue progress counters.
 - **Token Secrecy:** Secrets are passed to curl via owner-only configuration files (`-K`), keeping tokens out of `ps aux`, process tables, and command line histories.
 - **System Doctor:** Built-in `doctor` diagnostic command checks curl, permissions, disk reserves, dataset consistency, and server connectivity.
@@ -304,6 +305,37 @@ ETA: 00:49
 - **Dynamic Hot-Reloading:** If you update `telegram_bot_token` in `config.json` while a download is running, the bot thread detects the new token within 30 seconds and migrates polling in-memory without restarting.
 - **Diagnostic Audit:** Run `emby-dl doctor` to verify your bot token with Telegram's servers and confirm your `@bot_username`.
 
+### 8. Opt-In Mirror Selection & Benchmarking (`mirror`)
+
+When multiple Emby servers/mirrors carry the same library, you can register them in `<config_dir>/mirrors.json` (mode `0600`) and enable `"mirror_selection": { "enabled": true }` in `config.json` (off by default, preserving v1.3.5 behavior unless enabled or overridden with `--mirror`):
+
+```bash
+# Register mirrors (credentials stored in <config_dir>/mirrors.json, mode 0600)
+emby-dl mirror add fast-mirror http://mirror1.example.com:8096 --username user --token YOUR_TOKEN
+emby-dl mirror add backup-mirror http://mirror2.example.com:8096 --username user --mode direct --priority 200
+
+# Benchmark HLS & Direct throughput on mirrors (report-only; never auto-mutates download_mode)
+emby-dl mirror test --all --json
+
+# Manually set a mirror's download mode (explicit control)
+emby-dl mirror set-mode fast-mirror hls
+
+# Pin, unpin, inspect slot/quarantine state, or toggle mirrors
+emby-dl mirror set fast-mirror      # Pin downloads to one mirror
+emby-dl mirror auto                 # Restore automatic 2-hour slot selection
+emby-dl mirror status --json        # Slot, active/pinned mirror, hourly profile, quarantine
+emby-dl mirror list --json
+emby-dl mirror enable NAME | disable NAME | remove NAME
+
+# Per-run overrides on download, plan, queue, and watch
+emby-dl download "Show" S1 --mirror fast-mirror
+emby-dl download "Show" S1 --no-mirror-switch   # Bypass mirrors, use management server
+```
+
+- **Wall-clock 2-hour slots (`interval_hours: 2`):** Automatic selection aligns to fixed 2-hour boundaries (`00:00`, `02:00`, ..., `22:00`). Within a slot, downloads reuse the active mirror without re-probing; on a new slot, enabled unquarantined mirrors are probed sequentially and a switch only occurs if a faster mirror beats the current one by more than `switch_threshold_percent` (default `20%`).
+- **Quarantine & failover:** If an auto-selected mirror fails, it is quarantined for `quarantine_minutes` (`30`) and the episode retries fresh on another mirror (up to `mirror_max_retries: 2`, then management server fallback) without splicing partial files across mirrors. Runtime measurements and state live in `<downloads_dir>/mirror_state.json` (mode `0600`).
+- **`--mirror` vs `--source`:** `--mirror` chooses *which Emby server* serves the run, while `--source 1|N|max` chooses *which MediaSource version* of an episode to download.
+
 ---
 
 ## Command Reference
@@ -318,6 +350,7 @@ ETA: 00:49
 | `verify` | Audit downloaded files against server sizes (`--fix` to re-download bad files). |
 | `watch` | Periodically poll for new/missing episodes (`--once` for one check). |
 | `dataset` | Dataset inspection (`--stats`), integrity auditing (`--check`), and synchronization (`--sync`). |
+| `mirror` | Manage mirrors (`list`, `add`, `remove`, `enable`, `disable`, `set-mode`), benchmark (`test`), pin (`set`/`auto`), and inspect `status`. |
 | `doctor` | Diagnose dependencies, disk space, config permissions, and server health. |
 | `search` | Search for series by title. |
 | `list` | List seasons and episode counts for a series. |
