@@ -129,6 +129,7 @@ def make_state() -> dict:
         "hls_segment_size": 16384,
         "stream_requests": [],
         "hls_requests": [],
+        "playback_info_requests": [],
         "range_headers": [],
         "webhooks": [],
     }
@@ -353,6 +354,7 @@ class FakeHandler(BaseHTTPRequestHandler):
         match = re.match(r"^/Items/([^/]+)/PlaybackInfo$", parsed.path)
         if match:
             item_id = match.group(1)
+            state.setdefault("playback_info_requests", []).append(item_id)
             item = self._item(item_id)
             if not item:
                 self._text(404, "no such item")
@@ -2632,6 +2634,390 @@ class MirrorCliTests(unittest.TestCase):
         self.assertNotIn(secret, res_fail_add.stderr)
         err_payload = self.last_json(res_fail_add.stdout)
         self.assertIn("--token", err_payload["error"])
+
+
+class MirrorIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = Path(tempfile.mkdtemp(prefix="emby_dl_mirror_int_"))
+        self.config_dir = self.tempdir / "cfg"
+        self.downloads_dir = self.tempdir / "dl"
+        self.config_dir.mkdir()
+        self.downloads_dir.mkdir()
+        self.config_path = self.config_dir / "config.json"
+        self.mirrors_path = self.config_dir / "mirrors.json"
+        self.state_path = self.downloads_dir / "mirror_state.json"
+        self.dataset_path = self.downloads_dir / "downloaded_dataset.json"
+        self.servers = []
+        self.mgmt_server = self._new_server()
+        self.write_config()
+
+    def tearDown(self):
+        for srv in self.servers:
+            srv.stop()
+        shutil.rmtree(self.tempdir, ignore_errors=True)
+
+    def _new_server(self) -> FakeServer:
+        srv = FakeServer()
+        self.servers.append(srv)
+        return srv
+
+    def write_config(self, **overrides):
+        config = {
+            "server_url": self.mgmt_server.url,
+            "server_id": "srv",
+            "user_id": "user1",
+            "access_token": "mgmt-token",
+            "username": "tester",
+            "downloads_path": str(self.downloads_dir),
+            "download_settings": {
+                "download_mode": "direct",
+                "speed_limit_bytes": 5000,
+                "speed_time_seconds": 1,
+                "max_retries": 1,
+                "retry_delay_seconds": 0,
+                "retry_backoff_initial_seconds": 0,
+                "retry_backoff_max_seconds": 0,
+                "api_timeout_seconds": 5,
+                "api_retries": 0,
+                "head_timeout_seconds": 2,
+            },
+            "mirror_selection": {
+                "enabled": True,
+                "interval_hours": 2,
+                "switch_threshold_percent": 20,
+                "quarantine_minutes": 30,
+                "probe_bytes": 32_768,
+                "probe_samples": 2,
+                "probe_timeout_seconds": 10,
+            },
+        }
+        config = deep_merge(config, overrides)
+        self.config_path.write_text(
+            json.dumps(config, ensure_ascii=False), encoding="utf-8"
+        )
+        os.chmod(self.config_path, 0o600)
+        return config
+
+    def add_mirror(self, name: str, url: str, token: str = "m-tok",
+                   mode: str = "direct", priority: int = 10) -> None:
+        res = self.run_tool(
+            "mirror", "add", name, url,
+            "--username", "tester", "--token", token,
+            "--mode", mode, "--priority", str(priority), "--json",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+    def run_tool(self, *args, env=None):
+        command = [sys.executable, str(TOOL), "--config", str(self.config_path), *args]
+        full_env = dict(os.environ)
+        if env:
+            full_env.update(env)
+        return subprocess.run(
+            command, capture_output=True, text=True, timeout=120, env=full_env
+        )
+
+    @staticmethod
+    def last_json(output: str):
+        for line in reversed(output.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                continue
+        raise AssertionError(f"no JSON in output:\n{output}")
+
+    def read_dataset(self) -> dict:
+        return json.loads(self.dataset_path.read_text(encoding="utf-8"))
+
+    def test_plan_is_read_only_and_advisory(self):
+        srv1 = self._new_server()
+        self.add_mirror("m1", srv1.url, token="tok-1", mode="direct", priority=1)
+        self.assertFalse(self.state_path.exists())
+
+        res = self.run_tool("plan", "Alpha Show", "S1", "E1", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        plan = self.last_json(res.stdout)
+        self.assertIn("mirror", plan)
+        mirror_info = plan["mirror"]
+        self.assertEqual(
+            set(mirror_info.keys()),
+            {"name", "url", "measured_bps", "mode", "note"},
+        )
+        self.assertIsNone(mirror_info["measured_bps"])
+        self.assertIn("not measured", mirror_info["note"].lower())
+
+        # Read-only guarantee: no mirror_state.json created, zero probe traffic
+        self.assertFalse(self.state_path.exists())
+        self.assertEqual(srv1.state["stream_requests"], [])
+        self.assertEqual(srv1.state["hls_requests"], [])
+        self.assertEqual(srv1.state["playback_info_requests"], [])
+        self.assertEqual(self.mgmt_server.state["stream_requests"], [])
+        self.assertEqual(self.mgmt_server.state["hls_requests"], [])
+        self.assertEqual(self.mgmt_server.state["playback_info_requests"], [])
+
+        # Queue plan is also read-only and emits advisory mirror info
+        q_res = self.run_tool("queue", "plan", "Alpha Show", "S1", "E1", "--json")
+        self.assertEqual(q_res.returncode, 0, q_res.stderr + q_res.stdout)
+        q_plan = self.last_json(q_res.stdout)
+        self.assertIn("mirror", q_plan)
+        self.assertIn("not measured", q_plan["mirror"]["note"].lower())
+        self.assertFalse(self.state_path.exists())
+
+        # Plain plan output renders advisory mirror line
+        plain_res = self.run_tool("plan", "Alpha Show", "S1", "E1")
+        self.assertEqual(plain_res.returncode, 0, plain_res.stderr)
+        self.assertIn("Mirror", plain_res.stdout)
+        self.assertFalse(self.state_path.exists())
+
+        # Unknown --mirror on plan fails fast with exit 4
+        bad_plan = self.run_tool("plan", "Alpha Show", "S1", "E1", "--mirror", "nope", "--json")
+        self.assertEqual(bad_plan.returncode, 4)
+
+    def test_unknown_mirror_flag_fails_fast(self):
+        srv1 = self._new_server()
+        self.add_mirror("m1", srv1.url, token="tok-1")
+
+        res = self.run_tool(
+            "download", "Alpha Show", "S1", "E1", "--mirror", "does-not-exist", "--json"
+        )
+        self.assertEqual(res.returncode, 4, res.stderr + res.stdout)
+        payload = self.last_json(res.stdout)
+        self.assertEqual(payload["code"], 4)
+        self.assertFalse(self.dataset_path.exists())
+        self.assertEqual(self.mgmt_server.state["stream_requests"], [])
+        self.assertEqual(srv1.state["stream_requests"], [])
+
+    def test_download_and_queue_use_fastest_mirror_and_stamp_dataset(self):
+        srv_fast = self._new_server()
+        srv_slow = self._new_server()
+        srv_fast.state["chunk_delay_s"] = 0.0
+        srv_slow.state["hls_delay_s"] = 0.05
+
+        self.add_mirror("m_fast", srv_fast.url, token="tok-fast", mode="direct", priority=10)
+        self.add_mirror("m_slow", srv_slow.url, token="tok-slow", mode="hls", priority=1)
+
+        env = {"EMBY_MIRROR_NOW": "2026-11-25T10:05:00"}
+        res_dl = self.run_tool("download", "Alpha Show", "S1", "E1", "--json", env=env)
+        self.assertEqual(res_dl.returncode, 0, res_dl.stderr + res_dl.stdout)
+        dl_summary = self.last_json(res_dl.stdout)
+        self.assertEqual(dl_summary["downloaded"], 1)
+
+        res_q = self.run_tool("queue", "Alpha Show", "S1", "E2", "--json", env=env)
+        self.assertEqual(res_q.returncode, 0, res_q.stderr + res_q.stdout)
+
+        ds = self.read_dataset()
+        by_ep = {e["episode_number"]: e for e in ds["downloads"]}
+        self.assertEqual(set(by_ep), {1, 2})
+        for ep_num in (1, 2):
+            entry = by_ep[ep_num]
+            self.assertEqual(entry["mirror"], "m_fast")
+            self.assertEqual(entry["mirror_url"], srv_fast.url)
+            self.assertIsNotNone(entry["measured_bps"])
+            self.assertGreater(entry["measured_bps"], 0)
+
+        self.assertEqual(srv_slow.state["stream_requests"], [])
+        self.assertEqual(self.mgmt_server.state["stream_requests"], [])
+
+    def test_disabled_mode_and_cli_overrides(self):
+        srv_fast = self._new_server()
+        srv_slow = self._new_server()
+        self.write_config(mirror_selection={"enabled": False})
+        self.add_mirror("m_fast", srv_fast.url, token="tok-fast", mode="direct", priority=1)
+        self.add_mirror("m_slow", srv_slow.url, token="tok-slow", mode="direct", priority=2)
+
+        # 1. enabled=False uses management server
+        res_mgmt = self.run_tool("download", "Alpha Show", "S1", "E1", "--json")
+        self.assertEqual(res_mgmt.returncode, 0, res_mgmt.stderr + res_mgmt.stdout)
+        self.assertEqual(self.last_json(res_mgmt.stdout)["downloaded"], 1)
+        self.assertTrue(any(ep == "e11" for ep, _ in self.mgmt_server.state["stream_requests"]))
+
+        # 2. enabled=False + --mirror m_slow uses m_slow (unprobed -> measured_bps=None)
+        res_cli = self.run_tool(
+            "download", "Alpha Show", "S1", "E2", "--mirror", "m_slow", "--json"
+        )
+        self.assertEqual(res_cli.returncode, 0, res_cli.stderr + res_cli.stdout)
+        self.assertEqual(self.last_json(res_cli.stdout)["downloaded"], 1)
+        self.assertTrue(any(ep == "e12" for ep, _ in srv_slow.state["stream_requests"]))
+        self.assertEqual(srv_fast.state["stream_requests"], [])
+
+        # 3. enabled=True + pinned="m_slow" + --no-mirror-switch uses management server
+        self.write_config(mirror_selection={"enabled": True})
+        res_pin = self.run_tool("mirror", "set", "m_slow", "--json")
+        self.assertEqual(res_pin.returncode, 0, res_pin.stderr)
+
+        res_nosw = self.run_tool(
+            "download", "Alpha Show", "S2", "E1", "--no-mirror-switch", "--json"
+        )
+        self.assertEqual(res_nosw.returncode, 0, res_nosw.stderr + res_nosw.stdout)
+        self.assertEqual(self.last_json(res_nosw.stdout)["downloaded"], 1)
+        self.assertTrue(any(ep == "e21" for ep, _ in self.mgmt_server.state["stream_requests"]))
+
+        # 4. enabled=True + pinned="m_slow" (no --no-mirror-switch) uses m_slow with measured_bps=None
+        res_pinned_dl = self.run_tool("download", "Alpha Show", "S2", "E2", "--json")
+        self.assertEqual(res_pinned_dl.returncode, 0, res_pinned_dl.stderr + res_pinned_dl.stdout)
+        self.assertEqual(self.last_json(res_pinned_dl.stdout)["downloaded"], 1)
+        self.assertTrue(any(ep == "e22" for ep, _ in srv_slow.state["stream_requests"]))
+
+        ds = self.read_dataset()
+        by_id = {e["episode_id"]: e for e in ds["downloads"]}
+        self.assertEqual(by_id["e11"]["mirror"], "")
+        self.assertEqual(by_id["e11"]["mirror_url"], "")
+        self.assertIsNone(by_id["e11"]["measured_bps"])
+
+        self.assertEqual(by_id["e12"]["mirror"], "m_slow")
+        self.assertEqual(by_id["e12"]["mirror_url"], srv_slow.url)
+        self.assertIsNone(by_id["e12"]["measured_bps"])
+
+        self.assertEqual(by_id["e21"]["mirror"], "")
+        self.assertEqual(by_id["e21"]["mirror_url"], "")
+        self.assertIsNone(by_id["e21"]["measured_bps"])
+
+        self.assertEqual(by_id["e22"]["mirror"], "m_slow")
+        self.assertEqual(by_id["e22"]["mirror_url"], srv_slow.url)
+        self.assertIsNone(by_id["e22"]["measured_bps"])
+
+    def test_watch_switches_on_wall_clock_slot_boundary(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        self.write_config(mirror_selection={"enabled": True, "probe_item_id": "e22"})
+        self.add_mirror("m1", srv1.url, token="tok-1", mode="direct", priority=1)
+        self.add_mirror("m2", srv2.url, token="tok-2", mode="direct", priority=2)
+
+        # Hide e12 before tick 1 so tick 1 only downloads e11
+        saved_e12 = {}
+        for srv in (self.mgmt_server, srv1, srv2):
+            se1_eps = srv.state["episodes"]["se1"]
+            saved_e12[id(srv)] = [ep for ep in se1_eps if ep["Id"] == "e12"]
+            srv.state["episodes"]["se1"] = [ep for ep in se1_eps if ep["Id"] != "e12"]
+
+        srv1.state["chunk_delay_s"] = 0.0
+        srv2.state["chunk_delay_s"] = 0.025
+
+        tick1 = self.run_tool(
+            "watch", "Alpha Show", "S1", "--once", "--json",
+            env={"EMBY_MIRROR_NOW": "2026-11-25T10:05:00"},
+        )
+        self.assertEqual(tick1.returncode, 0, tick1.stderr + tick1.stdout)
+        self.assertEqual(self.last_json(tick1.stdout)["downloaded"], 1)
+
+        # Reveal e12 and flip server delays so m2 is >= 2x faster on next slot
+        for srv in (self.mgmt_server, srv1, srv2):
+            srv.state["episodes"]["se1"].extend(saved_e12[id(srv)])
+        srv1.state["chunk_delay_s"] = 0.03
+        srv2.state["chunk_delay_s"] = 0.0
+
+        tick2 = self.run_tool(
+            "watch", "Alpha Show", "S1", "--once", "--json",
+            env={"EMBY_MIRROR_NOW": "2026-11-25T12:05:00"},
+        )
+        self.assertEqual(tick2.returncode, 0, tick2.stderr + tick2.stdout)
+        self.assertEqual(self.last_json(tick2.stdout)["downloaded"], 1)
+
+        ds = self.read_dataset()
+        by_id = {e["episode_id"]: e for e in ds["downloads"]}
+        self.assertEqual(by_id["e11"]["mirror"], "m1")
+        self.assertEqual(by_id["e11"]["mirror_url"], srv1.url)
+        self.assertGreater(by_id["e11"]["measured_bps"], 0)
+        self.assertEqual(by_id["e12"]["mirror"], "m2")
+        self.assertEqual(by_id["e12"]["mirror_url"], srv2.url)
+        self.assertGreater(by_id["e12"]["measured_bps"], 0)
+
+        # verify stays strictly on the management server and skips nothing erroneously
+        srv1.state["stream_requests"].clear()
+        srv2.state["stream_requests"].clear()
+        res_verify = self.run_tool("verify", "Alpha Show", "--json")
+        self.assertEqual(res_verify.returncode, 0, res_verify.stderr + res_verify.stdout)
+        v_payload = self.last_json(res_verify.stdout)
+        self.assertEqual(len(v_payload["items"]), 2)
+        for item in v_payload["items"]:
+            self.assertEqual(item["status"], "ok")
+            self.assertEqual(item["verified_against"], "server")
+        self.assertEqual(srv1.state["stream_requests"], [])
+        self.assertEqual(srv2.state["stream_requests"], [])
+
+    def test_global_dedup_never_redownloads_across_mirrors(self):
+        srv1 = self._new_server()
+        srv2 = self._new_server()
+        self.write_config(mirror_selection={"enabled": True, "probe_item_id": "e22"})
+        self.add_mirror("m1", srv1.url, token="tok-1", mode="direct", priority=1)
+        self.add_mirror("m2", srv2.url, token="tok-2", mode="direct", priority=2)
+
+        srv1.state["chunk_delay_s"] = 0.0
+        srv2.state["chunk_delay_s"] = 0.025
+
+        res1 = self.run_tool(
+            "download", "Alpha Show", "S1", "E1", "--json",
+            env={"EMBY_MIRROR_NOW": "2026-11-25T10:05:00"},
+        )
+        self.assertEqual(res1.returncode, 0, res1.stderr + res1.stdout)
+        self.assertEqual(self.last_json(res1.stdout)["downloaded"], 1)
+
+        # Legacy dataset normalization & self_heal check: legacy entry defaults + self_healed measured_bps=None
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import emby_dl
+        dm = emby_dl.DatasetManager(str(self.downloads_dir))
+        normalized = dm._normalize_entry({"series_name": "Legacy", "season_number": 1, "episode_number": 1})
+        self.assertEqual(normalized["mirror"], "")
+        self.assertEqual(normalized["mirror_url"], "")
+        self.assertIsNone(normalized["measured_bps"])
+
+        # Flip delays so m2 wins slot 12:00:00
+        srv1.state["chunk_delay_s"] = 0.03
+        srv2.state["chunk_delay_s"] = 0.0
+        srv2.state["stream_requests"].clear()
+
+        res_dl2 = self.run_tool(
+            "download", "Alpha Show", "S1", "E1", "--json",
+            env={"EMBY_MIRROR_NOW": "2026-11-25T12:05:00"},
+        )
+        self.assertEqual(res_dl2.returncode, 0, res_dl2.stderr + res_dl2.stdout)
+        s_dl2 = self.last_json(res_dl2.stdout)
+        self.assertEqual(s_dl2["downloaded"], 0)
+        self.assertEqual(s_dl2["skipped"], 1)
+
+        res_q2 = self.run_tool(
+            "queue", "Alpha Show", "S1", "E1", "--json",
+            env={"EMBY_MIRROR_NOW": "2026-11-25T12:05:00"},
+        )
+        self.assertEqual(res_q2.returncode, 0, res_q2.stderr + res_q2.stdout)
+
+        # srv2 must never have received a stream request for e11
+        self.assertFalse(any(ep == "e11" for ep, _ in srv2.state["stream_requests"]))
+        ds = self.read_dataset()
+        self.assertEqual(len(ds["downloads"]), 1)
+        self.assertEqual(ds["downloads"][0]["mirror"], "m1")
+
+        # Self-heal via DownloadEngine.download_item with mirror_meta must keep measured_bps=None
+        self.dataset_path.unlink()
+        series_ds = self.downloads_dir / "Alpha Show" / "downloaded_dataset.json"
+        if series_ds.exists():
+            series_ds.unlink()
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        api = emby_dl.make_api(cfg)
+        dm_heal = emby_dl.DatasetManager(str(self.downloads_dir))
+        engine = emby_dl.DownloadEngine(cfg, api, dm_heal)
+        heal_res = engine.download_item(
+            "Alpha Show",
+            "s1",
+            {"season": 1, "episode": 1, "episode_id": "e11", "size_bytes": 60_000},
+            progress_mode="none",
+            mirror_meta={
+                "mode": "auto",
+                "mirror_name": "m1",
+                "mirror": {"server_url": srv1.url},
+                "measured_bps": 123_456.0,
+            },
+        )
+        self.assertEqual(heal_res["status"], "self_healed")
+        ds_healed = self.read_dataset()
+        self.assertEqual(len(ds_healed["downloads"]), 1)
+        self.assertEqual(ds_healed["downloads"][0]["mirror"], "")
+        self.assertEqual(ds_healed["downloads"][0]["mirror_url"], "")
+        self.assertIsNone(ds_healed["downloads"][0]["measured_bps"])
 
 
 if __name__ == "__main__":

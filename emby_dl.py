@@ -1323,6 +1323,9 @@ class DatasetManager:
         entry.setdefault("attempts", 0)
         entry.setdefault("tool_version", "")
         entry.setdefault("container", "")
+        entry.setdefault("mirror", "")
+        entry.setdefault("mirror_url", "")
+        entry.setdefault("measured_bps", None)
         size_bytes = parse_int(entry.get("size_bytes"))
         if not size_bytes:
             path = self.disk_path(entry)
@@ -1580,6 +1583,9 @@ class DatasetManager:
                         "attempts": previous.get("attempts", 0),
                         "tool_version": previous.get("tool_version", ""),
                         "duration_minutes": previous.get("duration_minutes"),
+                        "mirror": previous.get("mirror", ""),
+                        "mirror_url": previous.get("mirror_url", ""),
+                        "measured_bps": previous.get("measured_bps"),
                         "downloaded_at": previous.get(
                             "downloaded_at",
                             datetime.datetime.fromtimestamp(os.path.getmtime(path))
@@ -2877,6 +2883,132 @@ class MirrorManager:
         if not bool(self.settings.get("enabled", False)):
             return ("disabled", None)
         return ("auto", None)
+
+    def _latest_ok_bps(
+        self,
+        state: Dict[str, Any],
+        mirror_name: str,
+        eff_mode: str,
+        slot_dt: Optional[datetime.datetime] = None,
+    ) -> Optional[float]:
+        slot_bps: List[float] = []
+        any_bps: List[float] = []
+        for meas in state.get("measurements", []):
+            if (
+                isinstance(meas, dict)
+                and meas.get("ok") is True
+                and meas.get("mirror") == mirror_name
+                and _normalize_mirror_mode(meas.get("mode"), default=eff_mode) == eff_mode
+                and meas.get("bps") is not None
+            ):
+                try:
+                    val = float(meas["bps"])
+                except (TypeError, ValueError):
+                    continue
+                any_bps.append(val)
+                if slot_dt is not None:
+                    ts_dt = _parse_mirror_iso_dt(meas.get("ts"))
+                    if ts_dt is not None and ts_dt >= slot_dt:
+                        slot_bps.append(val)
+        if slot_bps:
+            return float(statistics.median(slot_bps))
+        if any_bps:
+            return any_bps[-1]
+        return None
+
+    def describe_advisory_selection(
+        self,
+        mirror_arg: Optional[str] = None,
+        no_mirror_switch: bool = False,
+    ) -> Dict[str, Any]:
+        """Read-only advisory mirror summary for plan/queue plan (never probes or writes state)."""
+        override_mode, override_mirror = self.resolve_selection_override(
+            mirror_arg=mirror_arg, no_mirror_switch=no_mirror_switch
+        )
+        base_mode = self.config.get("download_settings", {}).get("download_mode", "hls")
+        if override_mode == "cli_mirror" and override_mirror is not None:
+            return {
+                "name": override_mirror["name"],
+                "url": override_mirror.get("server_url") or "",
+                "measured_bps": None,
+                "mode": "cli_mirror",
+                "note": "selected via --mirror (not measured)",
+            }
+        if override_mode == "cli_no_switch":
+            return {
+                "name": None,
+                "url": None,
+                "measured_bps": None,
+                "mode": "cli_no_switch",
+                "note": "management server (--no-mirror-switch)",
+            }
+        if override_mode == "disabled":
+            note = (
+                "no mirrors configured (management server)"
+                if not self.has_mirrors()
+                else "mirror selection disabled (management server)"
+            )
+            return {
+                "name": None,
+                "url": None,
+                "measured_bps": None,
+                "mode": "disabled",
+                "note": note,
+            }
+        if override_mode == "pinned" and override_mirror is not None:
+            return {
+                "name": override_mirror["name"],
+                "url": override_mirror.get("server_url") or "",
+                "measured_bps": None,
+                "mode": "pinned",
+                "note": "pinned mirror (not measured)",
+            }
+
+        slot = self.current_slot()
+        slot_dt = _parse_mirror_iso_dt(slot)
+        state = self.load_state()
+        active_name = state.get("active_mirror")
+        active_mirror = self.get_mirror(active_name) if active_name else None
+        if (
+            active_name
+            and active_mirror is not None
+            and active_mirror.get("enabled", True)
+            and not self.is_quarantined(active_name, state)
+        ):
+            eff_mode = _normalize_mirror_mode(
+                active_mirror.get("download_mode") or base_mode, default="hls"
+            )
+            if state.get("last_slot") == slot:
+                measured_bps = self._latest_ok_bps(
+                    state, active_name, eff_mode, slot_dt=slot_dt
+                )
+                note = (
+                    f"active for slot {slot}"
+                    if measured_bps is not None
+                    else f"active for slot {slot} (not measured)"
+                )
+                return {
+                    "name": active_name,
+                    "url": active_mirror.get("server_url") or "",
+                    "measured_bps": measured_bps,
+                    "mode": "auto",
+                    "note": note,
+                }
+            return {
+                "name": active_name,
+                "url": active_mirror.get("server_url") or "",
+                "measured_bps": None,
+                "mode": "auto",
+                "note": f"current slot {slot} not measured yet (last active: {active_name})",
+            }
+
+        return {
+            "name": None,
+            "url": None,
+            "measured_bps": None,
+            "mode": "auto",
+            "note": f"not measured yet for slot {slot}; will probe mirrors on download",
+        }
 
     def choose_winner_for_slot(
         self,
@@ -4440,8 +4572,25 @@ class DownloadEngine:
                source: Optional[Dict[str, Any]] = None,
                source_index: int = 0, season_id: str = "",
                attempts: int = 1,
-               duration_minutes: Optional[float] = None) -> Dict[str, Any]:
+               duration_minutes: Optional[float] = None,
+               mirror_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         source = source or {}
+        meta = mirror_meta or {}
+        mirror_name = str(
+            meta.get("mirror_name")
+            or (meta.get("mirror") if isinstance(meta.get("mirror"), str) else "")
+            or ""
+        )
+        mirror_obj = meta.get("mirror") if isinstance(meta.get("mirror"), dict) else {}
+        mirror_url = str(mirror_obj.get("server_url") or meta.get("mirror_url") or "")
+        raw_bps = meta.get("measured_bps")
+        if not mirror_name:
+            mirror_url = ""
+            measured_bps: Optional[float] = None
+        elif meta.get("mode") in ("pinned", "cli_mirror", "cli_no_switch", "disabled"):
+            measured_bps = None
+        else:
+            measured_bps = float(raw_bps) if raw_bps is not None else None
         return {
             "series_name": series_name,
             "series_id": series_id,
@@ -4462,11 +4611,15 @@ class DownloadEngine:
             "tool_version": VERSION,
             "duration_minutes": duration_minutes,
             "downloaded_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "mirror": mirror_name,
+            "mirror_url": mirror_url,
+            "measured_bps": measured_bps,
         }
 
     def download_item(self, series_name: str, series_id: str, item: Dict[str, Any],
                       progress_mode: str = "auto",
-                      source_spec: str = "1") -> Dict[str, Any]:
+                      source_spec: str = "1",
+                      mirror_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Download one planned item. Returns status/path/size/series/episode."""
         season = int(item["season"])
         episode_number = int(item["episode"])
@@ -4517,12 +4670,13 @@ class DownloadEngine:
         def duration() -> float:
             return round((time.monotonic() - started) / 60.0, 2)
 
-        def record(size: int, attempts: int) -> None:
+        def record(size: int, attempts: int, self_healed: bool = False) -> None:
             self.dataset.add_entry(self._entry(
                 series_name, series_id, season, episode_number, episode_id,
                 original_name, file_name, relative, size, container,
                 source=source, source_index=source_index, season_id=season_id,
                 attempts=attempts, duration_minutes=duration(),
+                mirror_meta=None if self_healed else mirror_meta,
             ))
 
         def outcome(status: str, size: Optional[int] = None,
@@ -4553,7 +4707,7 @@ class DownloadEngine:
             disk_size = os.path.getsize(dest)
             if disk_size == expected or (recorded_size and disk_size == recorded_size):
                 if not recorded:
-                    record(disk_size, 1)
+                    record(disk_size, 1, self_healed=True)
                     return outcome("self_healed", disk_size, "recorded")
                 return outcome("skipped", disk_size, "ok")
             if disk_size > expected:
@@ -4733,7 +4887,9 @@ def describe_item(item: Dict[str, Any]) -> str:
 
 def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                  config: Dict[str, Any], progress_mode: str,
-                 json_output: bool, notify_summary: bool = False) -> int:
+                 json_output: bool, notify_summary: bool = False,
+                 mirror_meta: Optional[Dict[str, Any]] = None,
+                 mirror_manager: Optional[MirrorManager] = None) -> int:
     """Download every todo item in a plan. Returns 0 ok, 1 failures."""
     series = plan["series"]
     items = plan["items"]
@@ -4854,6 +5010,7 @@ def execute_plan(plan: Dict[str, Any], api: EmbyAPI, dataset: DatasetManager,
                 result = engine.download_item(
                     series["name"], series["id"], item, progress_mode=progress_mode,
                     source_spec=plan.get("source", "1"),
+                    mirror_meta=mirror_meta,
                 )
                 status = result["status"]
                 if status in ("downloaded", "self_healed"):
@@ -5233,7 +5390,9 @@ def update_queue_state(downloads_path: str, data: Dict[str, Any]) -> None:
 
 def execute_queue(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
                   queue: List[QueueItem], progress_mode: str = "auto",
-                  json_output: bool = False, notify_summary: bool = True) -> int:
+                  json_output: bool = False, notify_summary: bool = True,
+                  mirror_meta: Optional[Dict[str, Any]] = None,
+                  mirror_manager: Optional[MirrorManager] = None) -> int:
     """Execute a list of QueueItems sequentially with queue-level state and error isolation."""
     if not queue:
         if not json_output:
@@ -5352,7 +5511,9 @@ def execute_queue(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
                               resolve_unknown_sizes=False, source_spec=source_spec,
                               include_specials=item.include_specials)
             rc = execute_plan(plan, api, dataset, config, progress_mode,
-                              json_output, notify_summary=notify_summary)
+                              json_output, notify_summary=notify_summary,
+                              mirror_meta=mirror_meta,
+                              mirror_manager=mirror_manager)
             if rc == 0:
                 successful_series += 1
             else:
@@ -5383,7 +5544,9 @@ def execute_queue(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
                                   include_specials=item.include_specials)
                 if plan["summary"]["todo"] > 0:
                     rc = execute_plan(plan, api, dataset, config, progress_mode,
-                                      json_output, notify_summary=notify_summary)
+                                      json_output, notify_summary=notify_summary,
+                                      mirror_meta=mirror_meta,
+                                      mirror_manager=mirror_manager)
                     if rc == 0:
                         failed_series = max(0, failed_series - 1)
                         successful_series += 1
@@ -5417,12 +5580,27 @@ def execute_queue(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
     return 0 if failed_series == 0 else 1
 
 
+def _format_advisory_mirror_line(mirror_advisory: Dict[str, Any]) -> str:
+    label = mirror_advisory.get("name") or "management server"
+    if mirror_advisory.get("url"):
+        label += f" ({mirror_advisory['url']})"
+    if mirror_advisory.get("measured_bps") is not None:
+        label += f" @ {human_bytes(mirror_advisory['measured_bps'])}/s"
+    if mirror_advisory.get("note"):
+        label += f" - {mirror_advisory['note']}"
+    return f"Mirror [{mirror_advisory.get('mode', 'auto')}]: {label}"
+
+
 def plan_queue(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
-               queue: List[QueueItem], json_output: bool = False) -> int:
+               queue: List[QueueItem], json_output: bool = False,
+               mirror_advisory: Optional[Dict[str, Any]] = None) -> int:
     """Show plan and total sizes for a queue of series."""
     if not queue:
         info("Queue is empty.")
         return 0
+
+    if mirror_advisory is None:
+        mirror_advisory = MirrorManager(config).describe_advisory_selection()
 
     grand_total_eps = 0
     grand_todo_eps = 0
@@ -5462,6 +5640,7 @@ def plan_queue(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
     if json_output:
         emit_json({
             "queue_plans": series_plans,
+            "mirror": mirror_advisory,
             "summary": {
                 "total_series": len(queue),
                 "total_episodes": grand_total_eps,
@@ -5472,7 +5651,8 @@ def plan_queue(api: EmbyAPI, dataset: DatasetManager, config: Dict[str, Any],
         })
         return 0
 
-    info(f"\nGrand Total: {grand_todo_eps}/{grand_total_eps} episodes to download ({human_bytes(grand_todo_bytes)})")
+    info(f"\n{_format_advisory_mirror_line(mirror_advisory)}")
+    info(f"Grand Total: {grand_todo_eps}/{grand_total_eps} episodes to download ({human_bytes(grand_todo_bytes)})")
     return 0
 
 
@@ -5574,9 +5754,17 @@ def cmd_download(args: argparse.Namespace, config: Dict[str, Any],
             "Missing series name or --series-id (e.g. emby-dl download <series> "
             "[spec...], --series-id <id>, or -f <queue_file>)."
         )
+
+    mgr = MirrorManager(config)
+    selection_info = mgr.select_mirror_for_run(
+        mirror_arg=getattr(args, "mirror", None),
+        no_mirror_switch=bool(getattr(args, "no_mirror_switch", False)),
+    )
+    run_config = selection_info["config"]
+
     if queue_file or series_list or has_delimiter:
-        api = make_api(config)
-        dataset = DatasetManager(get_downloads_path(config))
+        api = make_api(run_config)
+        dataset = DatasetManager(get_downloads_path(run_config))
         queue: List[QueueItem] = []
         if queue_file:
             queue.extend(load_queue_from_file(queue_file))
@@ -5594,27 +5782,29 @@ def cmd_download(args: argparse.Namespace, config: Dict[str, Any],
         if queue:
             progress_mode = "json" if json_output else (getattr(args, "progress", None) or "auto")
             if getattr(args, "notify", False):
-                config.setdefault("notifications", {})["desktop"] = True
+                run_config.setdefault("notifications", {})["desktop"] = True
             webhook = getattr(args, "webhook", None)
             if webhook:
-                config.setdefault("notifications", {})["webhook_url"] = webhook
+                run_config.setdefault("notifications", {})["webhook_url"] = webhook
             notify_summary = bool(
                 getattr(args, "notify", False) or webhook
-                or config.get("notifications", {}).get("desktop")
-                or config.get("notifications", {}).get("webhook_url")
-                or config.get("notifications", {}).get("telegram_bot_token")
+                or run_config.get("notifications", {}).get("desktop")
+                or run_config.get("notifications", {}).get("webhook_url")
+                or run_config.get("notifications", {}).get("telegram_bot_token")
             )
-            return execute_queue(api, dataset, config, queue, progress_mode,
-                                 json_output, notify_summary=notify_summary)
+            return execute_queue(api, dataset, run_config, queue, progress_mode,
+                                 json_output, notify_summary=notify_summary,
+                                 mirror_meta=selection_info,
+                                 mirror_manager=mgr)
 
-    api = make_api(config)
+    api = make_api(run_config)
     series_name, spec_tokens = normalize_series_selection(
         getattr(args, "series", None), resolution_for(args), series_id)
     series = resolve_series_item(api, series_name, series_id)
     selection = parse_selection(spec_tokens)
     source_spec = parse_source_spec(getattr(args, "source", "1"))
-    dataset = DatasetManager(get_downloads_path(config))
-    plan = build_plan(api, dataset, config, series, selection,
+    dataset = DatasetManager(get_downloads_path(run_config))
+    plan = build_plan(api, dataset, run_config, series, selection,
                       resolve_unknown_sizes=False, source_spec=source_spec,
                       include_specials=bool(getattr(args, "include_specials", False)))
 
@@ -5622,10 +5812,13 @@ def cmd_download(args: argparse.Namespace, config: Dict[str, Any],
         emit_json_event(
             "start", series=plan["series"], selection=selection,
             source=source_spec,
+            mirror=selection_info.get("mirror_name"),
             total=plan["summary"]["total"], todo=plan["summary"]["todo"],
         )
     else:
         info(f"=== Series: {series.get('Name')} (id={series.get('Id')}) ===")
+        if selection_info.get("mirror_name"):
+            info(f"=== Mirror: {selection_info['mirror_name']} ({selection_info['mode']}) ===")
         if source_spec != "1":
             info(f"=== Source: {source_spec} ===")
         if plan["summary"]["total"] == 0:
@@ -5634,19 +5827,21 @@ def cmd_download(args: argparse.Namespace, config: Dict[str, Any],
 
     progress_mode = "json" if json_output else (getattr(args, "progress", None) or "auto")
     if getattr(args, "notify", False):
-        config.setdefault("notifications", {})["desktop"] = True
+        run_config.setdefault("notifications", {})["desktop"] = True
     webhook = getattr(args, "webhook", None)
     if webhook:
-        config.setdefault("notifications", {})["webhook_url"] = webhook
+        run_config.setdefault("notifications", {})["webhook_url"] = webhook
 
     notify_summary = bool(
         getattr(args, "notify", False) or webhook
-        or config.get("notifications", {}).get("desktop")
-        or config.get("notifications", {}).get("webhook_url")
-        or config.get("notifications", {}).get("telegram_bot_token")
+        or run_config.get("notifications", {}).get("desktop")
+        or run_config.get("notifications", {}).get("webhook_url")
+        or run_config.get("notifications", {}).get("telegram_bot_token")
     )
-    return execute_plan(plan, api, dataset, config, progress_mode,
-                        json_output, notify_summary=notify_summary)
+    return execute_plan(plan, api, dataset, run_config, progress_mode,
+                        json_output, notify_summary=notify_summary,
+                        mirror_meta=selection_info,
+                        mirror_manager=mgr)
 
 
 def cmd_plan(args: argparse.Namespace, config: Dict[str, Any],
@@ -5662,6 +5857,12 @@ def cmd_plan(args: argparse.Namespace, config: Dict[str, Any],
             "Missing series name or --series-id (e.g. emby-dl plan <series> "
             "[spec...], --series-id <id>, or -f <queue_file>)."
         )
+
+    mirror_advisory = MirrorManager(config).describe_advisory_selection(
+        mirror_arg=getattr(args, "mirror", None),
+        no_mirror_switch=bool(getattr(args, "no_mirror_switch", False)),
+    )
+
     if queue_file or series_list or has_delimiter:
         api = make_api(config)
         dataset = DatasetManager(get_downloads_path(config))
@@ -5679,7 +5880,8 @@ def cmd_plan(args: argparse.Namespace, config: Dict[str, Any],
                 qi = parse_series_and_spec_line(part)
                 if qi:
                     queue.append(qi)
-        return plan_queue(api, dataset, config, queue, json_output)
+        return plan_queue(api, dataset, config, queue, json_output,
+                          mirror_advisory=mirror_advisory)
 
     api = make_api(config)
     series_name, spec_tokens = normalize_series_selection(
@@ -5691,12 +5893,14 @@ def cmd_plan(args: argparse.Namespace, config: Dict[str, Any],
     plan = build_plan(api, dataset, config, series, selection,
                       resolve_unknown_sizes=True, source_spec=source_spec,
                       include_specials=bool(getattr(args, "include_specials", False)))
+    plan["mirror"] = mirror_advisory
 
     if json_output:
         emit_json(plan)
         return 0
 
     info(f"Series: {plan['series']['name']} (id={plan['series']['id']})")
+    info(_format_advisory_mirror_line(mirror_advisory))
     if source_spec != "1":
         info(f"Source: {source_spec} (plan shows the selected source per episode)")
     info("")
@@ -5737,9 +5941,8 @@ def cmd_plan(args: argparse.Namespace, config: Dict[str, Any],
 
 def cmd_queue(args: argparse.Namespace, config: Dict[str, Any],
               json_output: bool) -> int:
-    api = make_api(config)
-    dataset = DatasetManager(get_downloads_path(config))
     downloads_path = get_downloads_path(config)
+    dataset = DatasetManager(downloads_path)
 
     action = getattr(args, "action", None) or "run"
     tokens = getattr(args, "items", []) or []
@@ -5761,6 +5964,7 @@ def cmd_queue(args: argparse.Namespace, config: Dict[str, Any],
             items = [QueueItem(series="", spec=["all"], series_id=str(series_id))]
         if not items:
             raise UsageError("Could not parse series name from arguments.")
+        api = make_api(config)
         curr = load_persistent_queue(downloads_path)
         for it in items:
             if series_id:
@@ -5822,6 +6026,10 @@ def cmd_queue(args: argparse.Namespace, config: Dict[str, Any],
 
     # 5. Action: plan
     if action == "plan":
+        mirror_advisory = MirrorManager(config).describe_advisory_selection(
+            mirror_arg=getattr(args, "mirror", None),
+            no_mirror_switch=bool(getattr(args, "no_mirror_switch", False)),
+        )
         queue: List[QueueItem] = []
         if queue_file:
             queue.extend(load_queue_from_file(queue_file))
@@ -5832,9 +6040,18 @@ def cmd_queue(args: argparse.Namespace, config: Dict[str, Any],
         if not queue:
             info("Queue is empty. Specify series or a file to plan.")
             return 0
-        return plan_queue(api, dataset, config, apply_series_id(queue), json_output)
+        api = make_api(config)
+        return plan_queue(api, dataset, config, apply_series_id(queue), json_output,
+                          mirror_advisory=mirror_advisory)
 
     # 6. Action: run or direct execution
+    mirror_arg = getattr(args, "mirror", None)
+    no_mirror_switch = bool(getattr(args, "no_mirror_switch", False))
+    mgr = MirrorManager(config)
+    mgr.resolve_selection_override(
+        mirror_arg=mirror_arg, no_mirror_switch=no_mirror_switch
+    )
+
     queue = []
     if queue_file:
         queue.extend(load_queue_from_file(queue_file))
@@ -5856,22 +6073,30 @@ def cmd_queue(args: argparse.Namespace, config: Dict[str, Any],
         return 0
     queue = apply_series_id(queue)
 
+    selection_info = mgr.select_mirror_for_run(
+        mirror_arg=mirror_arg, no_mirror_switch=no_mirror_switch
+    )
+    run_config = selection_info["config"]
+    api = make_api(run_config)
+    dataset = DatasetManager(get_downloads_path(run_config))
+
     progress_mode = "json" if json_output else (getattr(args, "progress", None) or "auto")
     if getattr(args, "notify", False):
-        config.setdefault("notifications", {})["desktop"] = True
+        run_config.setdefault("notifications", {})["desktop"] = True
     webhook = getattr(args, "webhook", None)
     if webhook:
-        config.setdefault("notifications", {})["webhook_url"] = webhook
+        run_config.setdefault("notifications", {})["webhook_url"] = webhook
 
     notify_summary = bool(
         getattr(args, "notify", False) or webhook
-        or config.get("notifications", {}).get("desktop")
-        or config.get("notifications", {}).get("webhook_url")
-        or config.get("notifications", {}).get("telegram_bot_token")
+        or run_config.get("notifications", {}).get("desktop")
+        or run_config.get("notifications", {}).get("webhook_url")
+        or run_config.get("notifications", {}).get("telegram_bot_token")
     )
 
-    rc = execute_queue(api, dataset, config, queue, progress_mode,
-                       json_output, notify_summary=notify_summary)
+    rc = execute_queue(api, dataset, run_config, queue, progress_mode,
+                       json_output, notify_summary=notify_summary,
+                       mirror_meta=selection_info, mirror_manager=mgr)
     if is_persistent and rc == 0:
         save_persistent_queue(downloads_path, [])
     return rc
@@ -6174,6 +6399,12 @@ def cmd_watch(args: argparse.Namespace, config: Dict[str, Any],
         or config.get("notifications", {}).get("telegram_bot_token")
     )
 
+    mirror_arg = getattr(args, "mirror", None)
+    no_mirror_switch = bool(getattr(args, "no_mirror_switch", False))
+    MirrorManager(config).resolve_selection_override(
+        mirror_arg=mirror_arg, no_mirror_switch=no_mirror_switch
+    )
+
     if not json_output:
         info(f"Watching {series_name or series_id} ({selection['mode']}); "
              f"interval {interval}s. Ctrl-C to stop.")
@@ -6181,10 +6412,15 @@ def cmd_watch(args: argparse.Namespace, config: Dict[str, Any],
     while True:
         code = 0
         try:
-            api = make_api(config)
+            mgr = MirrorManager(config)
+            selection_info = mgr.select_mirror_for_run(
+                mirror_arg=mirror_arg, no_mirror_switch=no_mirror_switch
+            )
+            run_config = selection_info["config"]
+            api = make_api(run_config)
             series = resolve_series_item(api, series_name, series_id)
-            dataset = DatasetManager(get_downloads_path(config))
-            plan = build_plan(api, dataset, config, series, selection,
+            dataset = DatasetManager(get_downloads_path(run_config))
+            plan = build_plan(api, dataset, run_config, series, selection,
                               resolve_unknown_sizes=False, source_spec=source_spec,
                               include_specials=bool(getattr(args, "include_specials", False)))
             todo = plan["summary"]["todo"]
@@ -6192,6 +6428,7 @@ def cmd_watch(args: argparse.Namespace, config: Dict[str, Any],
                 emit_json_event(
                     "watch_tick", series=plan["series"], todo=todo,
                     total=plan["summary"]["total"],
+                    mirror=selection_info.get("mirror_name"),
                 )
             elif todo:
                 info(f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] "
@@ -6200,8 +6437,10 @@ def cmd_watch(args: argparse.Namespace, config: Dict[str, Any],
                 info(f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] No new episodes.")
 
             if todo:
-                code = execute_plan(plan, api, dataset, config, progress_mode,
-                                    json_output, notify_summary=notify_summary)
+                code = execute_plan(plan, api, dataset, run_config, progress_mode,
+                                    json_output, notify_summary=notify_summary,
+                                    mirror_meta=selection_info,
+                                    mirror_manager=mgr)
             elif json_output:
                 emit_json_event(
                     "summary", series=plan["series"], total=plan["summary"]["total"],
@@ -7446,6 +7685,18 @@ Exit codes: 0 ok, 1 failed, 2 not found, 3 config/auth/server,
         command_parser.add_argument("--json", action="store_true", dest="json_sub",
                                     help="Machine-readable output")
 
+    def add_mirror_flags(command_parser: argparse.ArgumentParser) -> None:
+        command_parser.add_argument(
+            "--mirror",
+            help="Use a specific configured mirror for this run",
+        )
+        command_parser.add_argument(
+            "--no-mirror-switch",
+            action="store_true",
+            dest="no_mirror_switch",
+            help="Bypass mirror selection and use the management server",
+        )
+
     download = sub.add_parser(
         "download",
         help="Download episodes (single series, queue file, or list)",
@@ -7473,6 +7724,7 @@ Examples:
     download.add_argument("--notify", action="store_true",
                           help="Desktop notification when the batch finishes")
     download.add_argument("--webhook", help="POST a completion webhook (Telegram-ready)")
+    add_mirror_flags(download)
     add_json(download)
 
     plan = sub.add_parser(
@@ -7496,6 +7748,7 @@ Examples:
                       help="Media source to plan for: 1 (default), N, or max")
     plan.add_argument("--include-specials", action="store_true",
                       help="With 'all': also include season 0 / specials")
+    add_mirror_flags(plan)
     add_json(plan)
 
     queue_cmd = sub.add_parser(
@@ -7550,6 +7803,7 @@ Subcommand Help:
     queue_cmd.add_argument("--progress", choices=["auto", "plain", "json", "none"])
     queue_cmd.add_argument("--notify", action="store_true", help="Desktop/Telegram notification")
     queue_cmd.add_argument("--webhook", help="Webhook URL")
+    add_mirror_flags(queue_cmd)
     add_json(queue_cmd)
 
     status = sub.add_parser("status", help="Show live download progress")
@@ -7576,6 +7830,7 @@ Subcommand Help:
     watch.add_argument("--notify", action="store_true")
     watch.add_argument("--webhook")
     watch.add_argument("--progress", choices=["auto", "plain", "json", "none"])
+    add_mirror_flags(watch)
     add_json(watch)
 
     dataset = sub.add_parser("dataset", help="Show or maintain the download dataset")
