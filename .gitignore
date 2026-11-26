@@ -51,3 +51,7 @@ package-lock.json
 # Exploratory dump files from early probing
 *.yml
 !/.github/workflows/*.yml
+
+# Local knowledge graph and superpowers planning docs
+.ua/
+docs/superpowers/
