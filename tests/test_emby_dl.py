@@ -563,6 +563,7 @@ class EmbyToolTest(unittest.TestCase):
         if env:
             full_env.update(env)
         return subprocess.run(command, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
                               timeout=120, env=full_env)
 
     @staticmethod
@@ -1217,7 +1218,8 @@ class EmbyToolTest(unittest.TestCase):
         empty_dir = self.tempdir / "empty_home"
         empty_dir.mkdir()
         cmd = [sys.executable, str(TOOL), "--config", str(empty_dir / "nonexistent.json")]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        res = subprocess.run(cmd, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=10)
         self.assertEqual(res.returncode, 0)
         self.assertIn("Welcome to emby_dl", res.stdout)
         self.assertIn("init", res.stdout)
@@ -1735,6 +1737,8 @@ class MirrorManagerUnitTests(unittest.TestCase):
         fresh_dir.mkdir()
         fresh_cfg_path = fresh_dir / "config.json"
         fresh_dl = fresh_dir / "dl"
+        proc_env = dict(os.environ)
+        proc_env["PYTHONIOENCODING"] = "cp1252"
         proc_init = subprocess.run(
             [
                 sys.executable, str(TOOL),
@@ -1742,14 +1746,16 @@ class MirrorManagerUnitTests(unittest.TestCase):
                 "--downloads-dir", str(fresh_dl),
                 "init", "--json",
             ],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60, env=proc_env,
         )
         self.assertEqual(proc_init.returncode, 0, proc_init.stderr + proc_init.stdout)
         saved_cfg = json.loads(fresh_cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(saved_cfg["mirror_selection"]["default_mirror"], "king1")
         mirrors_file = fresh_dir / "mirrors.json"
         self.assertTrue(mirrors_file.exists())
-        self.assertEqual(os.stat(mirrors_file).st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(os.stat(mirrors_file).st_mode & 0o777, 0o600)
         saved_mirrors = json.loads(mirrors_file.read_text(encoding="utf-8"))
         self.assertEqual([m["name"] for m in saved_mirrors["mirrors"]], ["king1", "king2", "king3"])
         for m in saved_mirrors["mirrors"]:
@@ -1816,7 +1822,7 @@ class MirrorManagerUnitTests(unittest.TestCase):
             },
         ]
 
-        cfg_disabled = self._base_config(enabled=False)
+        cfg_disabled = self._base_config(enabled=False, default_mirror="")
         mgr_disabled = emby_dl.MirrorManager(cfg_disabled)
         mgr_disabled.save_mirrors(mirrors)
 
@@ -2012,8 +2018,9 @@ class MirrorManagerUnitTests(unittest.TestCase):
         mgr = emby_dl.MirrorManager(cfg)
         mgr.save_mirrors([{"name": "m1", "server_url": "http://10.10.10.8:8096"}])
         mgr.save_state(mgr.load_state())
-        self.assertEqual(os.stat(mgr.registry_path).st_mode & 0o777, 0o600)
-        self.assertEqual(os.stat(mgr.state_path).st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(os.stat(mgr.registry_path).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(mgr.state_path).st_mode & 0o777, 0o600)
 
     def test_mirror_omitted_download_mode_inherits_base_mode(self):
         emby_dl = self._emby()
@@ -2113,7 +2120,8 @@ class MirrorProbeTests(unittest.TestCase):
         self.assertEqual(saved["access_token"], "secret-mirror-token-xyz")
         self.assertEqual(saved["user_id"], "user1")
         self.assertEqual(saved["server_id"], "srv_pub_1")
-        self.assertEqual(os.stat(mgr.registry_path).st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(os.stat(mgr.registry_path).st_mode & 0o777, 0o600)
 
         # Invalid passwordless response (401) with stale rejected token
         srv.state["allow_passwordless"] = False
@@ -2768,7 +2776,8 @@ class MirrorCliTests(unittest.TestCase):
         if env:
             full_env.update(env)
         return subprocess.run(
-            command, capture_output=True, text=True, timeout=120, env=full_env
+            command, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=120, env=full_env
         )
 
     @staticmethod
@@ -2804,7 +2813,8 @@ class MirrorCliTests(unittest.TestCase):
         self.assertEqual(add1_json["mirror"]["name"], "m1")
         self.assertEqual(add1_json["mirror"]["download_mode"], "direct")
         self.assertEqual(add1_json["mirror"]["access_token"], "***hidden***")
-        self.assertEqual(os.stat(self.mirrors_path).st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(os.stat(self.mirrors_path).st_mode & 0o777, 0o600)
 
         # Reject invalid mode and invalid URL and duplicate name with exit 4
         res_bad_mode = self.run_tool(
@@ -3087,6 +3097,8 @@ class MirrorCliTests(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
             env=env,
         )
@@ -3178,7 +3190,7 @@ class MirrorCliTests(unittest.TestCase):
                 "--downloads-dir", str(alt_dl),
                 "mirror", "default", "m2", "--json",
             ],
-            capture_output=True, text=True, timeout=120,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
         )
         self.assertEqual(proc_set.returncode, 0, proc_set.stderr + proc_set.stdout)
         set_data = self.last_json(proc_set.stdout)
@@ -3293,7 +3305,8 @@ class MirrorIntegrationTests(unittest.TestCase):
         if env:
             full_env.update(env)
         return subprocess.run(
-            command, capture_output=True, text=True, timeout=120, env=full_env
+            command, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=120, env=full_env
         )
 
     @staticmethod
@@ -3815,7 +3828,8 @@ class MirrorFailoverTests(unittest.TestCase):
         if env:
             full_env.update(env)
         return subprocess.run(
-            command, capture_output=True, text=True, timeout=120, env=full_env
+            command, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=120, env=full_env
         )
 
     @staticmethod
